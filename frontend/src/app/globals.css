@@ -3,20 +3,25 @@
 @tailwind utilities;
 
 :root {
-  --brand-bg: #090D16;
-  --brand-surface: #111827;
-  --brand-border: #1F2937;
+  --brand-bg: #071E18;
+  --brand-surface: #0D2E25;
+  --brand-border: #1B4D3E;
   --brand-accent: #A3F700;
+  --brand-accent-ink: #06261E;
   --brand-cream: #F5F3EA;
-  --brand-muted: #94A3B8;
+  --brand-muted: #B5CEC6;
 }
 
 @layer base {
+  html {
+    font-size: 16px;
+  }
+
   html,
   body {
     background-color: var(--brand-bg);
     color: var(--brand-cream);
-    @apply antialiased;
+    @apply text-base antialiased;
   }
 }
 
@@ -26,16 +31,16 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: #090D16;
+  background: #071E18;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #1F2937;
+  background: #1B4D3E;
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #334155;
+  background: #286B57;
 }
 
 @media print {
@@ -47,7 +52,7 @@
   html,
   body {
     background: #ffffff !important;
-    color: #111827 !important;
+    color: #06261E !important;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }

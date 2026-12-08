@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import unicodedata
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -104,8 +105,14 @@ app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
 
 
 class LoginRequest(BaseModel):
-    legajo: str = Field(..., min_length=2, max_length=32)
+    nombre: str | None = Field(default=None, max_length=120)
+    legajo: str | None = Field(default=None, max_length=32)
     pin: str = Field(..., min_length=4, max_length=8)
+
+
+def _fold_text(value: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", value or "")
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).strip().lower()
 
 
 class ChatRequest(BaseModel):
@@ -712,20 +719,46 @@ async def health() -> dict:
     return {"status": "ok"}
 
 
+@app.get("/api/auth/operators")
+async def auth_operators(db: AsyncSession = Depends(get_db)) -> dict:
+    res = await db.execute(select(Usuario.nombre).order_by(Usuario.id.asc()))
+    return {"operadores": [row[0] for row in res.all()]}
+
+
 @app.post("/api/auth/login")
 async def auth_login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> dict:
-    legajo_norm = payload.legajo.strip().upper()
-    res = await db.execute(select(Usuario).where(Usuario.legajo == legajo_norm))
-    user = res.scalar_one_or_none()
-    if not user or not verify_pin_hash(payload.pin, user.legajo, user.pin_hash):
-        raise HTTPException(status_code=401, detail="Legajo o PIN incorrecto.")
+    query = (payload.nombre or payload.legajo or "").strip()
+    if len(query) < 2:
+        raise HTTPException(status_code=400, detail="Ingresá tu nombre y apellido.")
 
-    pozo_default, pozos_disponibles = await _get_pozos_for_user(db, user)
-    token = create_auth_token(user.id, user.legajo, user.rol)
+    q_fold = _fold_text(query)
+    res = await db.execute(select(Usuario).order_by(Usuario.id.asc()))
+    all_users = list(res.scalars().all())
+
+    exact_matches: list[Usuario] = []
+    partial_matches: list[Usuario] = []
+    for u in all_users:
+        name_fold = _fold_text(u.nombre)
+        legajo_fold = _fold_text(u.legajo)
+        if q_fold == name_fold or q_fold == legajo_fold:
+            exact_matches.append(u)
+        elif q_fold in name_fold:
+            partial_matches.append(u)
+
+    candidates = exact_matches + partial_matches
+    matched_user = next(
+        (u for u in candidates if verify_pin_hash(payload.pin, u.legajo, u.pin_hash)),
+        None,
+    )
+    if not matched_user:
+        raise HTTPException(status_code=401, detail="Nombre o PIN incorrecto.")
+
+    pozo_default, pozos_disponibles = await _get_pozos_for_user(db, matched_user)
+    token = create_auth_token(matched_user.id, matched_user.legajo, matched_user.rol)
 
     return {
         "token": token,
-        "usuario": _serialize_usuario(user),
+        "usuario": _serialize_usuario(matched_user),
         "pozo_activo_default": pozo_default,
         "pozos_disponibles": pozos_disponibles,
     }

@@ -156,10 +156,10 @@ export default function AudioRecorder({
         onClick={toggleRecording}
         disabled={disabled || isProcessing}
         aria-label={isRecording ? "Detener grabación de voz" : "Grabar reporte por voz"}
-        className={`flex h-12 min-w-[3.25rem] items-center justify-center gap-2 rounded-xl px-4 text-sm font-bold transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${
+        className={`flex h-12 min-h-[48px] min-w-[48px] items-center justify-center gap-2 rounded-xl px-4 text-base font-bold transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${
           isRecording
             ? "animate-pulse bg-red-600 text-[#F5F3EA] shadow-lg shadow-red-600/30 hover:bg-red-500"
-            : "bg-[#A3F700] text-[#090D16] shadow-lg shadow-[#A3F700]/20 hover:bg-[#b5ff2e]"
+            : "bg-[#A3F700] text-[#06261E] shadow-lg shadow-[#A3F700]/20 hover:bg-[#b5ff2e]"
         }`}
       >
         {isProcessing ? (
@@ -167,7 +167,7 @@ export default function AudioRecorder({
         ) : isRecording ? (
           <>
             <Square className="h-4 w-4 fill-current" />
-            <span className="font-mono text-xs">{formattedTime}</span>
+            <span className="font-mono text-sm">{formattedTime}</span>
           </>
         ) : (
           <>
@@ -176,7 +176,7 @@ export default function AudioRecorder({
           </>
         )}
       </button>
-      {error && <p className="text-[11px] text-red-400">{error}</p>}
+      {error && <p className="text-sm text-red-300">{error}</p>}
     </div>
   );
 }

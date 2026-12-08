@@ -8,13 +8,13 @@ interface BrandLogoProps {
 export function BrandIsotype({
   className = "h-10 w-10",
   withBadge = false,
-  cutoutColor = "#090D16",
+  cutoutColor = "#071E18",
 }: {
   className?: string;
   withBadge?: boolean;
   cutoutColor?: string;
 }) {
-  const haloColor = withBadge ? "#090D16" : cutoutColor;
+  const haloColor = withBadge ? "#06261E" : cutoutColor;
 
   return (
     <svg
@@ -24,7 +24,7 @@ export function BrandIsotype({
       className={className}
       aria-hidden="true"
     >
-      {withBadge && <rect width="64" height="64" rx="14" fill="#090D16" />}
+      {withBadge && <rect width="64" height="64" rx="14" fill="#06261E" />}
       {/* Burbuja de chat redondeada con pico inferior izquierdo */}
       <path
         d="M19 27H42.5C47.75 27 52 31.25 52 36.5V42C52 47.25 47.75 51.5 42.5 51.5H23.5L12.2 57.8C11.1 58.4 9.85 57.35 10.3 56.15L13.4 48.2C11.05 46.5 9.5 44.1 9.5 42V36.5C9.5 31.25 13.75 27 19 27Z"
@@ -89,7 +89,7 @@ export default function BrandLogo({
     size === "lg"
       ? "text-3xl sm:text-4xl"
       : size === "sm"
-      ? "text-lg sm:text-xl"
+      ? "text-xl"
       : "text-2xl";
 
   const underlineHeight =
@@ -109,11 +109,11 @@ export default function BrandLogo({
           <div
             className={`inline-flex items-baseline gap-1.5 font-black italic leading-none tracking-tight ${wordmarkSize}`}
           >
-            <span className={isLight ? "text-[#090D16]" : "text-[#F5F3EA]"}>
+            <span className={isLight ? "text-[#06261E]" : "text-[#F5F3EA]"}>
               Che,
             </span>
             <span className="relative inline-block pb-1">
-              <span className={isLight ? "text-[#090D16]" : "text-[#A3F700]"}>
+              <span className={isLight ? "text-[#06261E]" : "text-[#A3F700]"}>
                 Raúl
               </span>
               <svg
@@ -136,8 +136,8 @@ export default function BrandLogo({
 
           {subtitle && (
             <p
-              className={`mt-1 text-[11px] font-medium ${
-                isLight ? "text-slate-600" : "text-slate-400"
+              className={`mt-1 text-sm font-medium ${
+                isLight ? "text-slate-600" : "text-[#B5CEC6]"
               }`}
             >
               {subtitle}
