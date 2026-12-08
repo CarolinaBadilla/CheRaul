@@ -2,15 +2,16 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
 import httpx
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai_service import (
@@ -18,9 +19,18 @@ from app.ai_service import (
     get_embedding,
     process_supervisor_input,
 )
-from app.database import get_db, init_db
-from app.models import Alerta, Evento, SOP, Turno
-from app.security import UPLOAD_DIR, compute_hash, validate_and_save_image, verify_pin
+from app.database import AsyncSessionLocal, get_db, init_db
+from app.models import Alerta, AsignacionPozo, Evento, Pozo, SOP, Turno, Usuario
+from app.security import (
+    UPLOAD_DIR,
+    compute_hash,
+    create_auth_token,
+    get_current_user,
+    hash_pin,
+    require_gerencia,
+    validate_and_save_image,
+    verify_pin_hash,
+)
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 NPT_USD_PER_MIN = 85
@@ -30,6 +40,10 @@ AXIS_DISPLAY_LABELS = {
     "LOGISTICA": "LOGÍSTICA",
     "ENERGIA": "ENERGÍA",
 }
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _compute_global_risk(alertas: list[Alerta], eventos: list[Evento]) -> tuple[str, str]:
@@ -54,14 +68,22 @@ def _compute_global_risk(alertas: list[Alerta], eventos: list[Evento]) -> tuple[
     return "VERDE", "VERDE · OPERACIÓN NORMAL"
 
 
+async def _ensure_default_seed() -> None:
+    async with AsyncSessionLocal() as db:
+        count = (await db.execute(select(func.count(Usuario.id)))).scalar_one()
+        if count == 0:
+            await _seed_demo_data(db)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     await init_db()
+    await _ensure_default_seed()
     yield
 
 
-app = FastAPI(title="Che Raúl API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Che, Raúl API", version="2.0.0", lifespan=lifespan)
 
 allowed_origins = [
     origin.strip()
@@ -74,17 +96,24 @@ app.add_middleware(
     allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Demo-Pin"],
+    allow_headers=["Authorization", "Content-Type", "X-Demo-Pin", "X-User-Legajo", "X-User-Pin"],
 )
 
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
 
 
+class LoginRequest(BaseModel):
+    legajo: str = Field(..., min_length=2, max_length=32)
+    pin: str = Field(..., min_length=4, max_length=8)
+
+
 class ChatRequest(BaseModel):
-    turno_id: int
-    operador: str = Field(..., min_length=1, max_length=120)
-    rol: Literal["supervisor", "gerencia"] = "supervisor"
+    turno_id: int | None = None
+    pozo_id: int | None = None
+    operador: str | None = None
+    rol: Literal["supervisor", "gerencia"] | None = None
+    modo: Literal["reporte", "consulta"] | None = None
     texto: str = ""
     audio_b64: str | None = None
     mime_type: str | None = None
@@ -92,10 +121,24 @@ class ChatRequest(BaseModel):
 
 
 class TelemetryMockRequest(BaseModel):
-    turno_id: int
+    turno_id: int | None = None
+    pozo_id: int | None = None
     sensor: str = Field(..., min_length=1, max_length=80)
     valor: float
     unidad: str = Field(..., min_length=1, max_length=32)
+
+
+class CreatePozoRequest(BaseModel):
+    codigo: str = Field(..., min_length=3, max_length=64)
+    nombre: str = Field(..., min_length=3, max_length=160)
+    set_activo: str = Field(..., min_length=2, max_length=64)
+    etapa_actual: int = Field(default=1, ge=1, le=200)
+
+
+class AssignUsersRequest(BaseModel):
+    pozo_id: int
+    usuario_id: int | None = None
+    usuario_ids: list[int] | None = None
 
 
 def _normalize_category(value: str) -> str:
@@ -123,9 +166,20 @@ def _normalize_role(value: str) -> str:
     return "gerencia" if "gerencia" in value.strip().lower() else "supervisor"
 
 
+def _serialize_usuario(usuario: Usuario) -> dict:
+    return {
+        "id": usuario.id,
+        "legajo": usuario.legajo,
+        "nombre": usuario.nombre,
+        "cargo": usuario.cargo,
+        "rol": usuario.rol,
+    }
+
+
 def _serialize_turno(turno: Turno) -> dict:
     return {
         "id": turno.id,
+        "pozo_id": turno.pozo_id,
         "pozo": turno.pozo,
         "set_fractura": turno.set_fractura,
         "etapa_actual": turno.etapa_actual,
@@ -162,14 +216,171 @@ def _serialize_alerta(alerta: Alerta) -> dict:
     }
 
 
-async def _get_turno_or_404(db: AsyncSession, turno_id: int) -> Turno:
-    turno = await db.get(Turno, turno_id)
-    if not turno:
-        raise HTTPException(status_code=404, detail=f"Turno {turno_id} no encontrado.")
-    return turno
+def _serialize_pozo_access(
+    pozo: Pozo,
+    turno_id: int | None,
+    user: Usuario,
+    asignacion_activa: bool,
+) -> dict:
+    solo_lectura = (
+        pozo.estado == "CERRADO"
+        or user.rol == "GERENCIA"
+        or (user.rol in {"SUPERVISOR", "HSE"} and not asignacion_activa)
+    )
+    return {
+        "id": pozo.id,
+        "turno_id": turno_id or pozo.id,
+        "codigo": pozo.codigo,
+        "nombre": pozo.nombre,
+        "set_activo": pozo.set_activo,
+        "etapa_actual": pozo.etapa_actual,
+        "estado": pozo.estado,
+        "fecha_cierre": pozo.fecha_cierre.isoformat() if pozo.fecha_cierre else None,
+        "solo_lectura": solo_lectura,
+        "asignacion_activa": asignacion_activa,
+    }
 
 
-async def _build_rag_context(db: AsyncSession, turno: Turno, query_text: str) -> str:
+async def _get_pozos_for_user(db: AsyncSession, user: Usuario) -> tuple[dict | None, list[dict]]:
+    turnos_res = await db.execute(select(Turno).order_by(Turno.id.desc()))
+    turno_by_pozo: dict[int, int] = {}
+    for t in turnos_res.scalars().all():
+        if t.pozo_id and t.pozo_id not in turno_by_pozo:
+            turno_by_pozo[t.pozo_id] = t.id
+
+    pozos_list: list[dict] = []
+
+    if user.rol == "GERENCIA":
+        pozos_res = await db.execute(select(Pozo).order_by(Pozo.id.asc()))
+        all_pozos = list(pozos_res.scalars().all())
+        all_pozos.sort(key=lambda p: (0 if p.estado == "ACTIVO" else 1, p.id))
+        for p in all_pozos:
+            pozos_list.append(
+                _serialize_pozo_access(p, turno_by_pozo.get(p.id), user, asignacion_activa=True)
+            )
+    else:
+        asig_res = await db.execute(
+            select(AsignacionPozo, Pozo)
+            .join(Pozo, AsignacionPozo.pozo_id == Pozo.id)
+            .where(AsignacionPozo.usuario_id == user.id)
+        )
+        rows = list(asig_res.all())
+        rows.sort(
+            key=lambda pair: (
+                0 if (pair[1].estado == "ACTIVO" and pair[0].activa) else 1,
+                0 if pair[1].estado == "ACTIVO" else 1,
+                pair[1].id,
+            )
+        )
+        for asig, pozo in rows:
+            pozos_list.append(
+                _serialize_pozo_access(
+                    pozo,
+                    turno_by_pozo.get(pozo.id),
+                    user,
+                    asignacion_activa=bool(asig.activa and pozo.estado == "ACTIVO"),
+                )
+            )
+
+    default_pozo = next(
+        (p for p in pozos_list if p["estado"] == "ACTIVO" and p["asignacion_activa"]),
+        None,
+    ) or next((p for p in pozos_list if p["estado"] == "ACTIVO"), None) or (
+        pozos_list[0] if pozos_list else None
+    )
+
+    return default_pozo, pozos_list
+
+
+async def _resolve_pozo_and_turno(
+    db: AsyncSession,
+    pozo_id: int | None = None,
+    turno_id: int | None = None,
+) -> tuple[Pozo, Turno]:
+    pozo: Pozo | None = None
+    turno: Turno | None = None
+
+    if pozo_id is not None:
+        pozo = await db.get(Pozo, pozo_id)
+        if pozo:
+            res = await db.execute(
+                select(Turno).where(Turno.pozo_id == pozo.id).order_by(Turno.id.desc()).limit(1)
+            )
+            turno = res.scalar_one_or_none()
+
+    if turno is None and turno_id is not None:
+        turno = await db.get(Turno, turno_id)
+        if turno and turno.pozo_id:
+            pozo = await db.get(Pozo, turno.pozo_id)
+        elif pozo is None:
+            # Fallback: si pasaron un pozo_id en el path /dashboard/{id}
+            pozo = await db.get(Pozo, turno_id)
+            if pozo:
+                res = await db.execute(
+                    select(Turno).where(Turno.pozo_id == pozo.id).order_by(Turno.id.desc()).limit(1)
+                )
+                turno = res.scalar_one_or_none()
+
+    if not pozo or not turno:
+        raise HTTPException(status_code=404, detail="Pozo o turno no encontrado.")
+
+    return pozo, turno
+
+
+async def _check_well_access(
+    db: AsyncSession,
+    user: Usuario,
+    pozo: Pozo,
+    require_write: bool = False,
+) -> bool:
+    """Valida lectura/escritura sobre el pozo. Devuelve asignacion_activa."""
+    if pozo.estado == "CERRADO" and require_write:
+        raise HTTPException(
+            status_code=403,
+            detail="Pozo cerrado: solo se permiten consultas históricas y exportación de PDF.",
+        )
+
+    if user.rol == "GERENCIA":
+        if require_write:
+            raise HTTPException(
+                status_code=403,
+                detail="El rol GERENCIA opera en modo consulta y administración sobre el pozo.",
+            )
+        return pozo.estado == "ACTIVO"
+
+    res = await db.execute(
+        select(AsignacionPozo).where(
+            AsignacionPozo.usuario_id == user.id,
+            AsignacionPozo.pozo_id == pozo.id,
+        )
+    )
+    asig = res.scalar_one_or_none()
+    if not asig:
+        raise HTTPException(
+            status_code=403,
+            detail=f"No tenés acceso asignado al pozo {pozo.codigo}.",
+        )
+
+    if require_write and not asig.activa:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Tu asignación en {pozo.codigo} es histórica (solo lectura).",
+        )
+
+    return bool(asig.activa and pozo.estado == "ACTIVO")
+
+
+async def _get_well_crew(db: AsyncSession, pozo_id: int) -> list[dict]:
+    res = await db.execute(
+        select(Usuario)
+        .join(AsignacionPozo, AsignacionPozo.usuario_id == Usuario.id)
+        .where(AsignacionPozo.pozo_id == pozo_id, AsignacionPozo.activa.is_(True))
+        .order_by(Usuario.rol.desc(), Usuario.nombre.asc())
+    )
+    return [_serialize_usuario(u) for u in res.scalars().all()]
+
+
+async def _build_rag_context(db: AsyncSession, pozo: Pozo, turno: Turno, query_text: str) -> str:
     if query_text.strip():
         query_emb = await get_embedding(query_text)
         sops_res = await db.execute(
@@ -205,23 +416,23 @@ async def _build_rag_context(db: AsyncSession, turno: Turno, query_text: str) ->
     alertas = list(alertas_res.scalars().all())
 
     lines = [
-        f"TURNO ACTIVO: Pozo {turno.pozo} | Set {turno.set_fractura} | Etapa actual: {turno.etapa_actual}",
+        f"POZO: {pozo.codigo} ({pozo.nombre}) | Estado: {pozo.estado} | Set: {pozo.set_activo} | Etapa actual: {pozo.etapa_actual}",
         "",
         "SOPS APLICABLES:",
     ]
     for sop in sops:
         lines.append(f"- [{sop.categoria}] {sop.titulo}: {sop.contenido}")
 
-    lines.append("\nEVENTOS RELEVANTES DEL TURNO:")
+    lines.append("\nEVENTOS RELEVANTES DEL POZO:")
     if eventos:
         for ev in eventos:
             lines.append(
-                f"- [{ev.categoria}] {ev.operador} (NPT {ev.npt_minutos} min, hash {ev.hash_integridad}): {ev.resumen_tecnico}"
+                f"- [{ev.categoria}] {ev.operador} (NPT {ev.npt_minutos} min): {ev.resumen_tecnico}"
             )
     else:
         lines.append("- Sin eventos previos registrados.")
 
-    lines.append("\nALERTAS ACTIVAS:")
+    lines.append("\nALERTAS DEL POZO:")
     if alertas:
         for al in alertas:
             lines.append(f"- [{al.eje} / {al.severidad}] {al.titulo}: {al.descripcion}")
@@ -231,38 +442,367 @@ async def _build_rag_context(db: AsyncSession, turno: Turno, query_text: str) ->
     return "\n".join(lines)
 
 
+async def _seed_demo_data(db: AsyncSession) -> dict:
+    sops_path = DATA_DIR / "sops_vaca_muerta.json"
+    seed_path = DATA_DIR / "demo_seed.json"
+
+    if not sops_path.exists() or not seed_path.exists():
+        raise HTTPException(
+            status_code=500,
+            detail=f"No se encontraron archivos seed en {DATA_DIR}.",
+        )
+
+    sops_data = json.loads(sops_path.read_text(encoding="utf-8"))
+    seed_data = json.loads(seed_path.read_text(encoding="utf-8"))
+
+    await db.execute(
+        text(
+            "TRUNCATE TABLE asignaciones_pozo, alertas, eventos, turnos, pozos, usuarios, sops "
+            "RESTART IDENTITY CASCADE;"
+        )
+    )
+
+    now = _utcnow()
+
+    # 1. Pozos (3)
+    pozo_aguada = Pozo(
+        codigo="PAD-AGUADA-PICHANA-04",
+        nombre="Aguada Pichana Oeste — Pad 04",
+        set_activo="SET-04",
+        etapa_actual=16,
+        estado="ACTIVO",
+        fecha_cierre=None,
+    )
+    pozo_loma = Pozo(
+        codigo="PAD-LOMA-CAMPANA-12",
+        nombre="Loma Campana — Pad 12",
+        set_activo="SET-02",
+        etapa_actual=24,
+        estado="CERRADO",
+        fecha_cierre=now - timedelta(days=4),
+    )
+    pozo_bajada = Pozo(
+        codigo="PAD-BAJADA-DEL-PALO-07",
+        nombre="Bajada del Palo Este — Pad 07",
+        set_activo="SET-01",
+        etapa_actual=8,
+        estado="ACTIVO",
+        fecha_cierre=None,
+    )
+    db.add_all([pozo_aguada, pozo_loma, pozo_bajada])
+    await db.flush()
+
+    # Turnos asociados (1 por pozo)
+    turno_aguada = Turno(
+        pozo_id=pozo_aguada.id,
+        pozo=pozo_aguada.codigo,
+        set_fractura=pozo_aguada.set_activo,
+        etapa_actual=pozo_aguada.etapa_actual,
+        activo=True,
+    )
+    turno_loma = Turno(
+        pozo_id=pozo_loma.id,
+        pozo=pozo_loma.codigo,
+        set_fractura=pozo_loma.set_activo,
+        etapa_actual=pozo_loma.etapa_actual,
+        activo=False,
+    )
+    turno_bajada = Turno(
+        pozo_id=pozo_bajada.id,
+        pozo=pozo_bajada.codigo,
+        set_fractura=pozo_bajada.set_activo,
+        etapa_actual=pozo_bajada.etapa_actual,
+        activo=True,
+    )
+    db.add_all([turno_aguada, turno_loma, turno_bajada])
+    await db.flush()
+
+    # 2. Usuarios (4)
+    u_martin = Usuario(
+        legajo="LEG-104",
+        nombre="Martín Pereyra",
+        cargo="Supervisor Campo (Turno Saliente)",
+        rol="SUPERVISOR",
+        pin_hash=hash_pin("1111", "LEG-104"),
+    )
+    u_facundo = Usuario(
+        legajo="LEG-108",
+        nombre="Facundo Ríos",
+        cargo="Supervisor Campo (Turno Relevo)",
+        rol="SUPERVISOR",
+        pin_hash=hash_pin("2222", "LEG-108"),
+    )
+    u_luciana = Usuario(
+        legajo="LEG-312",
+        nombre="Luciana Benítez",
+        cargo="Especialista HSE",
+        rol="HSE",
+        pin_hash=hash_pin("3333", "LEG-312"),
+    )
+    u_laura = Usuario(
+        legajo="LEG-901",
+        nombre="Ing. Laura Méndez",
+        cargo="Gerencia / Company Man",
+        rol="GERENCIA",
+        pin_hash=hash_pin("9999", "LEG-901"),
+    )
+    db.add_all([u_martin, u_facundo, u_luciana, u_laura])
+    await db.flush()
+
+    # 3. Asignaciones según reglas de negocio
+    db.add_all(
+        [
+            # Martín: activo en Aguada Pichana 04 + historial cerrado en Loma Campana 12
+            AsignacionPozo(usuario_id=u_martin.id, pozo_id=pozo_aguada.id, activa=True),
+            AsignacionPozo(usuario_id=u_martin.id, pozo_id=pozo_loma.id, activa=False),
+            # Facundo: comparte Aguada Pichana 04 activo + historial cerrado en Loma Campana 12
+            AsignacionPozo(usuario_id=u_facundo.id, pozo_id=pozo_aguada.id, activa=True),
+            AsignacionPozo(usuario_id=u_facundo.id, pozo_id=pozo_loma.id, activa=False),
+            # Luciana (HSE): asignada simultáneamente a ambos pozos activos
+            AsignacionPozo(usuario_id=u_luciana.id, pozo_id=pozo_aguada.id, activa=True),
+            AsignacionPozo(usuario_id=u_luciana.id, pozo_id=pozo_bajada.id, activa=True),
+        ]
+    )
+
+    # 4. SOPs
+    sop_embeddings = await asyncio.gather(
+        *[get_embedding(f"{s['titulo']} {s['contenido']}") for s in sops_data]
+    )
+    for sop_item, emb in zip(sops_data, sop_embeddings):
+        db.add(
+            SOP(
+                titulo=sop_item["titulo"],
+                categoria=_normalize_category(sop_item["categoria"]),
+                contenido=sop_item["contenido"],
+                embedding=emb,
+            )
+        )
+
+    # 5. Eventos y alertas de los 3 pozos
+    eventos_seed_all: list[tuple[int, dict]] = []
+    for ev in seed_data.get("eventos", []):
+        eventos_seed_all.append((turno_aguada.id, ev))
+
+    # Eventos históricos para el pozo cerrado PAD-LOMA-CAMPANA-12
+    eventos_seed_all.extend(
+        [
+            (
+                turno_loma.id,
+                {
+                    "operador": "Martín Pereyra",
+                    "usuario_rol": "supervisor",
+                    "mensaje_original": "Cerramos la etapa 24 en Loma Campana 12 sin novedades de presión. Se ejecutó desplazamiento final y aislamiento LOTO del manifold.",
+                    "resumen_tecnico": "Finalización de etapa 24 en SET-02 (PAD-LOMA-CAMPANA-12) con desplazamiento completo, purga a 0 psi y bloqueo LOTO para inicio de rig-down.",
+                    "categoria": "ENERGIA",
+                    "npt_minutos": 0,
+                },
+            ),
+            (
+                turno_loma.id,
+                {
+                    "operador": "Facundo Ríos",
+                    "usuario_rol": "supervisor",
+                    "mensaje_original": "Completamos desarme de líneas de alta y limpieza de locación con inspección HSE aprobada. Demora de 20 min esperando grúa por lluvia.",
+                    "resumen_tecnico": "Rig-down completo de líneas de alta presión y liberación HSE de locación en PAD-LOMA-CAMPANA-12. Demora menor de grúa por llovizna (NPT: 20 min).",
+                    "categoria": "LOGISTICA",
+                    "npt_minutos": 20,
+                },
+            ),
+        ]
+    )
+
+    # Eventos activos para PAD-BAJADA-DEL-PALO-07
+    eventos_seed_all.extend(
+        [
+            (
+                turno_bajada.id,
+                {
+                    "operador": "Luciana Benítez",
+                    "usuario_rol": "supervisor",
+                    "mensaje_original": "Inspección HSE en Bajada del Palo 07 antes de etapa 8: anemómetro en 46 km/h, zona roja delimitada y señalero en tolva en alerta amarilla.",
+                    "resumen_tecnico": "Control preventivo HSE previo a etapa 8 en SET-01 (PAD-BAJADA-DEL-PALO-07). Viento en 46 km/h bajo alerta amarilla con monitoreo cada 15 min según SOP.",
+                    "categoria": "HSE",
+                    "npt_minutos": 0,
+                },
+            ),
+            (
+                turno_bajada.id,
+                {
+                    "operador": "Luciana Benítez",
+                    "usuario_rol": "supervisor",
+                    "mensaje_original": "Recalibración de sensor de densidad en blender de SET-01 antes de bombear arena 40/70 en etapa 8. Tomó 15 minutos.",
+                    "resumen_tecnico": "Calibración preventiva de densímetro en blender de SET-01 antes del inicio de etapa 8 (PAD-BAJADA-DEL-PALO-07). NPT registrado: 15 min.",
+                    "categoria": "ENERGIA",
+                    "npt_minutos": 15,
+                },
+            ),
+        ]
+    )
+
+    evento_embeddings = await asyncio.gather(
+        *[
+            get_embedding(f"{ev['categoria']} | {ev['resumen_tecnico']} | {ev['mensaje_original']}")
+            for _tid, ev in eventos_seed_all
+        ]
+    )
+
+    for (tid, ev_item), emb in zip(eventos_seed_all, evento_embeddings):
+        categoria = _normalize_category(ev_item["categoria"])
+        npt_minutos = int(ev_item.get("npt_minutos", 0))
+        hash_integridad = compute_hash(
+            f"{tid}|{ev_item['operador']}|{ev_item['mensaje_original']}|{ev_item['resumen_tecnico']}|{categoria}|{npt_minutos}"
+        )
+        db.add(
+            Evento(
+                turno_id=tid,
+                operador=ev_item["operador"],
+                usuario_rol=_normalize_role(ev_item.get("usuario_rol", "supervisor")),
+                mensaje_original=ev_item["mensaje_original"],
+                resumen_tecnico=ev_item["resumen_tecnico"],
+                categoria=categoria,
+                npt_minutos=npt_minutos,
+                foto_url=ev_item.get("foto_url"),
+                hash_integridad=hash_integridad,
+                embedding=emb,
+            )
+        )
+
+    # Alertas iniciales
+    alertas_aguada = seed_data.get("alertas", [])
+    for al_item in alertas_aguada:
+        db.add(
+            Alerta(
+                turno_id=turno_aguada.id,
+                eje=_normalize_category(al_item["eje"]),
+                severidad=_normalize_severity(al_item["severidad"]),
+                titulo=al_item["titulo"],
+                descripcion=al_item["descripcion"],
+            )
+        )
+
+    db.add(
+        Alerta(
+            turno_id=turno_bajada.id,
+            eje="HSE",
+            severidad="AMARILLA",
+            titulo="Alerta Amarilla por viento en pad (46 km/h)",
+            descripcion=(
+                "Ráfagas entre 40 y 55 km/h en PAD-BAJADA-DEL-PALO-07. Operar descarga de arena "
+                "con señalero dedicado y control de anemómetro cada 15 minutos según SOP."
+            ),
+        )
+    )
+
+    await db.commit()
+
+    return {
+        "status": "ok",
+        "turno_id": turno_aguada.id,
+        "pozo_id": pozo_aguada.id,
+        "pozos_cargados": 3,
+        "usuarios_cargados": 4,
+        "sops_cargados": len(sops_data),
+        "eventos_cargados": len(eventos_seed_all),
+        "alertas_cargadas": len(alertas_aguada) + 1,
+    }
+
+
 @app.get("/health")
 async def health() -> dict:
     return {"status": "ok"}
 
 
-@app.post("/api/upload-photo", dependencies=[Depends(verify_pin)])
-async def upload_photo(file: UploadFile = File(...)) -> dict:
+@app.post("/api/auth/login")
+async def auth_login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> dict:
+    legajo_norm = payload.legajo.strip().upper()
+    res = await db.execute(select(Usuario).where(Usuario.legajo == legajo_norm))
+    user = res.scalar_one_or_none()
+    if not user or not verify_pin_hash(payload.pin, user.legajo, user.pin_hash):
+        raise HTTPException(status_code=401, detail="Legajo o PIN incorrecto.")
+
+    pozo_default, pozos_disponibles = await _get_pozos_for_user(db, user)
+    token = create_auth_token(user.id, user.legajo, user.rol)
+
+    return {
+        "token": token,
+        "usuario": _serialize_usuario(user),
+        "pozo_activo_default": pozo_default,
+        "pozos_disponibles": pozos_disponibles,
+    }
+
+
+@app.get("/api/auth/me")
+async def auth_me(
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    pozo_default, pozos_disponibles = await _get_pozos_for_user(db, user)
+    return {
+        "usuario": _serialize_usuario(user),
+        "pozo_activo_default": pozo_default,
+        "pozos_disponibles": pozos_disponibles,
+    }
+
+
+@app.post("/api/upload-photo")
+async def upload_photo(
+    file: UploadFile = File(...),
+    pozo_id: int | None = Form(default=None),
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    if pozo_id is not None:
+        pozo, _turno = await _resolve_pozo_and_turno(db, pozo_id=pozo_id)
+        await _check_well_access(db, user, pozo, require_write=True)
+    elif user.rol == "GERENCIA":
+        raise HTTPException(
+            status_code=403,
+            detail="El rol GERENCIA no puede adjuntar evidencia operativa de campo.",
+        )
+
     foto_url = await validate_and_save_image(file)
     return {"foto_url": foto_url}
 
 
-@app.post("/api/chat", dependencies=[Depends(verify_pin)])
-async def chat(payload: ChatRequest, db: AsyncSession = Depends(get_db)) -> dict:
-    turno = await _get_turno_or_404(db, payload.turno_id)
+@app.post("/api/chat")
+async def chat(
+    payload: ChatRequest,
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    pozo, turno = await _resolve_pozo_and_turno(
+        db, pozo_id=payload.pozo_id, turno_id=payload.turno_id
+    )
 
     if not payload.texto.strip() and not payload.audio_b64:
         raise HTTPException(status_code=400, detail="Debés enviar texto o audio.")
 
-    try:
-        context = await _build_rag_context(db, turno, payload.texto)
+    is_consulta = payload.modo == "consulta" or (
+        payload.modo is None and (payload.rol == "gerencia" or user.rol == "GERENCIA")
+    )
 
-        if payload.rol == "gerencia":
-            if not payload.texto.strip():
-                raise HTTPException(status_code=400, detail="Las consultas de gerencia requieren texto.")
+    if is_consulta:
+        await _check_well_access(db, user, pozo, require_write=False)
+        if not payload.texto.strip():
+            raise HTTPException(status_code=400, detail="Las consultas requieren texto.")
+        try:
+            context = await _build_rag_context(db, pozo, turno, payload.texto)
             answer = await answer_management_query(payload.texto, context)
-            return {
-                "rol": "gerencia",
-                "respuesta_chat": answer,
-                "evento": None,
-                "alerta": None,
-            }
+        except (RuntimeError, httpx.HTTPError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail=f"Error al procesar con IA: {exc}") from exc
+        return {
+            "rol": "gerencia",
+            "modo": "consulta",
+            "respuesta_chat": answer,
+            "evento": None,
+            "alerta": None,
+        }
 
+    # Modo reporte operativo: bloquea 403 en pozos cerrados, Gerencia o asignaciones inactivas
+    await _check_well_access(db, user, pozo, require_write=True)
+
+    try:
+        context = await _build_rag_context(db, pozo, turno, payload.texto)
         ai_result = await process_supervisor_input(
             text=payload.texto,
             audio_b64=payload.audio_b64,
@@ -273,21 +813,21 @@ async def chat(payload: ChatRequest, db: AsyncSession = Depends(get_db)) -> dict
         resumen_tecnico = ai_result["resumen_tecnico"]
         categoria = ai_result["categoria"]
         npt_minutos = ai_result["npt_minutos"]
-
         embedding = await get_embedding(f"{categoria} | {resumen_tecnico} | {mensaje_original}")
     except HTTPException:
         raise
     except (RuntimeError, httpx.HTTPError, ValueError) as exc:
         raise HTTPException(status_code=502, detail=f"Error al procesar con IA: {exc}") from exc
 
+    operador_nombre = user.nombre
     hash_integridad = compute_hash(
-        f"{turno.id}|{payload.operador}|{mensaje_original}|{resumen_tecnico}|{categoria}|{npt_minutos}"
+        f"{turno.id}|{operador_nombre}|{mensaje_original}|{resumen_tecnico}|{categoria}|{npt_minutos}"
     )
 
     evento = Evento(
         turno_id=turno.id,
-        operador=payload.operador.strip(),
-        usuario_rol="supervisor",
+        operador=operador_nombre,
+        usuario_rol=user.rol.lower(),
         mensaje_original=mensaje_original,
         resumen_tecnico=resumen_tecnico,
         categoria=categoria,
@@ -317,6 +857,7 @@ async def chat(payload: ChatRequest, db: AsyncSession = Depends(get_db)) -> dict
 
     return {
         "rol": "supervisor",
+        "modo": "reporte",
         "respuesta_chat": ai_result["respuesta_chat"],
         "resumen_tecnico": resumen_tecnico,
         "categoria": categoria,
@@ -326,9 +867,14 @@ async def chat(payload: ChatRequest, db: AsyncSession = Depends(get_db)) -> dict
     }
 
 
-@app.get("/api/dashboard/{turno_id}", dependencies=[Depends(verify_pin)])
-async def dashboard(turno_id: int, db: AsyncSession = Depends(get_db)) -> dict:
-    turno = await _get_turno_or_404(db, turno_id)
+@app.get("/api/dashboard/{target_id}")
+async def dashboard(
+    target_id: int,
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    pozo, turno = await _resolve_pozo_and_turno(db, pozo_id=target_id, turno_id=target_id)
+    asignacion_activa = await _check_well_access(db, user, pozo, require_write=False)
 
     eventos_res = await db.execute(
         select(Evento)
@@ -343,13 +889,17 @@ async def dashboard(turno_id: int, db: AsyncSession = Depends(get_db)) -> dict:
 
     eventos = list(eventos_res.scalars().all())
     alertas = list(alertas_res.scalars().all())
+    cuadrilla = await _get_well_crew(db, pozo.id)
 
     npt_minutos = sum(ev.npt_minutos for ev in eventos)
     npt_usd = npt_minutos * NPT_USD_PER_MIN
     riesgo_global, riesgo_motivo = _compute_global_risk(alertas, eventos)
 
     return {
+        "pozo": _serialize_pozo_access(pozo, turno.id, user, asignacion_activa=asignacion_activa),
         "turno": _serialize_turno(turno),
+        "cuadrilla": cuadrilla,
+        "ultimo_evento_relevo": _serialize_evento(eventos[0]) if eventos else None,
         "kpis": {
             "npt_minutos": npt_minutos,
             "npt_usd": npt_usd,
@@ -362,9 +912,14 @@ async def dashboard(turno_id: int, db: AsyncSession = Depends(get_db)) -> dict:
     }
 
 
-@app.get("/api/handover-report/{turno_id}", dependencies=[Depends(verify_pin)])
-async def handover_report(turno_id: int, db: AsyncSession = Depends(get_db)) -> dict:
-    turno = await _get_turno_or_404(db, turno_id)
+@app.get("/api/handover-report/{target_id}")
+async def handover_report(
+    target_id: int,
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    pozo, turno = await _resolve_pozo_and_turno(db, pozo_id=target_id, turno_id=target_id)
+    await _check_well_access(db, user, pozo, require_write=False)
 
     eventos_res = await db.execute(
         select(Evento)
@@ -385,10 +940,11 @@ async def handover_report(turno_id: int, db: AsyncSession = Depends(get_db)) -> 
     _riesgo_global, riesgo_motivo = _compute_global_risk(alertas, eventos)
 
     md = [
-        f"# Parte de Relevo Gerencial — {turno.pozo}",
+        f"# Parte de Relevo Gerencial — {pozo.codigo} ({pozo.nombre})",
         "",
-        f"- **Set de Fractura:** {turno.set_fractura}",
-        f"- **Etapa Actual:** {turno.etapa_actual}",
+        f"- **Estado del Pozo:** {pozo.estado}",
+        f"- **Set de Fractura:** {pozo.set_activo}",
+        f"- **Etapa Actual:** {pozo.etapa_actual}",
         f"- **NPT Acumulado:** {npt_minutos} min (Impacto estimado: USD {npt_usd:,})",
         f"- **Estado Operativo y Riesgo:** {riesgo_motivo}",
         "",
@@ -399,7 +955,7 @@ async def handover_report(turno_id: int, db: AsyncSession = Depends(get_db)) -> 
         for al in alertas:
             md.append(f"- **[{al.eje} | {al.severidad}] {al.titulo}**: {al.descripcion}")
     else:
-        md.append("- Sin alertas activas en el turno.")
+        md.append("- Sin alertas activas en el pozo.")
 
     md.append("")
     md.append("## Bitácora Cronológica y Trazabilidad")
@@ -413,7 +969,7 @@ async def handover_report(turno_id: int, db: AsyncSession = Depends(get_db)) -> 
                 f"   - {ev.resumen_tecnico}"
             )
     else:
-        md.append("- Sin eventos registrados en el turno.")
+        md.append("- Sin eventos registrados.")
 
     report_body = "\n".join(md)
     report_hash = compute_hash(report_body)
@@ -422,105 +978,50 @@ async def handover_report(turno_id: int, db: AsyncSession = Depends(get_db)) -> 
     return {"markdown": markdown}
 
 
-@app.post("/api/seed-demo", dependencies=[Depends(verify_pin)])
-async def seed_demo(db: AsyncSession = Depends(get_db)) -> dict:
-    sops_path = DATA_DIR / "sops_vaca_muerta.json"
-    seed_path = DATA_DIR / "demo_seed.json"
+@app.post("/api/seed-demo")
+async def seed_demo(
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    legajo_actual = user.legajo
+    summary = await _seed_demo_data(db)
 
-    if not sops_path.exists() or not seed_path.exists():
-        raise HTTPException(
-            status_code=500,
-            detail=f"No se encontraron archivos seed en {DATA_DIR}.",
+    # Recuperar usuario re-sembrado con el mismo legajo para refrescar su vista
+    res = await db.execute(select(Usuario).where(Usuario.legajo == legajo_actual))
+    refreshed_user = res.scalar_one_or_none()
+    if refreshed_user:
+        pozo_default, pozos_disponibles = await _get_pozos_for_user(db, refreshed_user)
+        summary["token"] = create_auth_token(
+            refreshed_user.id, refreshed_user.legajo, refreshed_user.rol
         )
+        summary["usuario"] = _serialize_usuario(refreshed_user)
+        summary["pozo_activo_default"] = pozo_default
+        summary["pozos_disponibles"] = pozos_disponibles
 
-    sops_data = json.loads(sops_path.read_text(encoding="utf-8"))
-    seed_data = json.loads(seed_path.read_text(encoding="utf-8"))
+    return summary
 
-    await db.execute(text("TRUNCATE TABLE alertas, eventos, turnos, sops RESTART IDENTITY CASCADE;"))
 
-    turno_data = seed_data["turno"]
-    turno = Turno(
-        pozo=turno_data["pozo"],
-        set_fractura=turno_data["set_fractura"],
-        etapa_actual=int(turno_data["etapa_actual"]),
-        activo=True,
+@app.post("/api/telemetry/mock")
+async def telemetry_mock(
+    payload: TelemetryMockRequest,
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    pozo, turno = await _resolve_pozo_and_turno(
+        db, pozo_id=payload.pozo_id, turno_id=payload.turno_id
     )
-    db.add(turno)
-    await db.flush()
-
-    sop_embeddings = await asyncio.gather(
-        *[get_embedding(f"{s['titulo']} {s['contenido']}") for s in sops_data]
-    )
-    for sop_item, emb in zip(sops_data, sop_embeddings):
-        db.add(
-            SOP(
-                titulo=sop_item["titulo"],
-                categoria=_normalize_category(sop_item["categoria"]),
-                contenido=sop_item["contenido"],
-                embedding=emb,
-            )
-        )
-
-    eventos_data = seed_data.get("eventos", [])
-    evento_embeddings = await asyncio.gather(
-        *[
-            get_embedding(f"{ev['categoria']} | {ev['resumen_tecnico']} | {ev['mensaje_original']}")
-            for ev in eventos_data
-        ]
-    )
-    for ev_item, emb in zip(eventos_data, evento_embeddings):
-        categoria = _normalize_category(ev_item["categoria"])
-        npt_minutos = int(ev_item.get("npt_minutos", 0))
-        hash_integridad = compute_hash(
-            f"{turno.id}|{ev_item['operador']}|{ev_item['mensaje_original']}|{ev_item['resumen_tecnico']}|{categoria}|{npt_minutos}"
-        )
-        db.add(
-            Evento(
-                turno_id=turno.id,
-                operador=ev_item["operador"],
-                usuario_rol=_normalize_role(ev_item.get("usuario_rol", "supervisor")),
-                mensaje_original=ev_item["mensaje_original"],
-                resumen_tecnico=ev_item["resumen_tecnico"],
-                categoria=categoria,
-                npt_minutos=npt_minutos,
-                foto_url=ev_item.get("foto_url"),
-                hash_integridad=hash_integridad,
-                embedding=emb,
-            )
-        )
-
-    alertas_data = seed_data.get("alertas", [])
-    for al_item in alertas_data:
-        db.add(
-            Alerta(
-                turno_id=turno.id,
-                eje=_normalize_category(al_item["eje"]),
-                severidad=_normalize_severity(al_item["severidad"]),
-                titulo=al_item["titulo"],
-                descripcion=al_item["descripcion"],
-            )
-        )
-
-    await db.commit()
-
-    return {
-        "status": "ok",
-        "turno_id": turno.id,
-        "sops_cargados": len(sops_data),
-        "eventos_cargados": len(eventos_data),
-        "alertas_cargadas": len(alertas_data),
-    }
-
-
-@app.post("/api/telemetry/mock", dependencies=[Depends(verify_pin)])
-async def telemetry_mock(payload: TelemetryMockRequest, db: AsyncSession = Depends(get_db)) -> dict:
-    turno = await _get_turno_or_404(db, payload.turno_id)
+    await _check_well_access(db, user, pozo, require_write=True)
 
     sensor_norm = payload.sensor.strip().lower()
     unidad_norm = payload.unidad.strip().lower()
 
     alerta: Alerta | None = None
-    if ("viento" in sensor_norm or "wind" in sensor_norm or "anem" in sensor_norm or "km/h" in unidad_norm) and payload.valor > 55:
+    if (
+        "viento" in sensor_norm
+        or "wind" in sensor_norm
+        or "anem" in sensor_norm
+        or "km/h" in unidad_norm
+    ) and payload.valor > 55:
         alerta = Alerta(
             turno_id=turno.id,
             eje="HSE",
@@ -532,7 +1033,12 @@ async def telemetry_mock(payload: TelemetryMockRequest, db: AsyncSession = Depen
                 "Suspender maniobras de izaje de inmediato."
             ),
         )
-    elif ("presion" in sensor_norm or "presión" in sensor_norm or "pressure" in sensor_norm or "psi" in unidad_norm) and payload.valor > 9500:
+    elif (
+        "presion" in sensor_norm
+        or "presión" in sensor_norm
+        or "pressure" in sensor_norm
+        or "psi" in unidad_norm
+    ) and payload.valor > 9500:
         alerta = Alerta(
             turno_id=turno.id,
             eje="ENERGIA",
@@ -554,4 +1060,254 @@ async def telemetry_mock(payload: TelemetryMockRequest, db: AsyncSession = Depen
         "status": "ok",
         "alerta_generada": alerta is not None,
         "alerta": _serialize_alerta(alerta) if alerta else None,
+    }
+
+
+# ==================== ENDPOINTS EXCLUSIVOS GERENCIA ====================
+
+
+@app.get("/api/admin/overview")
+async def admin_overview(
+    _admin: Usuario = Depends(require_gerencia),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    pozos_res = await db.execute(select(Pozo).order_by(Pozo.id.asc()))
+    pozos = list(pozos_res.scalars().all())
+    pozos.sort(key=lambda p: (0 if p.estado == "ACTIVO" else 1, p.id))
+
+    turnos_res = await db.execute(select(Turno))
+    turnos_by_pozo = {t.pozo_id: t for t in turnos_res.scalars().all() if t.pozo_id}
+
+    eventos_res = await db.execute(select(Evento))
+    eventos_by_turno: dict[int, list[Evento]] = {}
+    for ev in eventos_res.scalars().all():
+        eventos_by_turno.setdefault(ev.turno_id, []).append(ev)
+
+    alertas_res = await db.execute(select(Alerta))
+    alertas_by_turno: dict[int, list[Alerta]] = {}
+    for al in alertas_res.scalars().all():
+        alertas_by_turno.setdefault(al.turno_id, []).append(al)
+
+    asig_res = await db.execute(
+        select(AsignacionPozo, Usuario, Pozo)
+        .join(Usuario, AsignacionPozo.usuario_id == Usuario.id)
+        .join(Pozo, AsignacionPozo.pozo_id == Pozo.id)
+        .where(AsignacionPozo.activa.is_(True))
+    )
+    crew_by_pozo: dict[int, list[dict]] = {}
+    active_pozos_by_user: dict[int, list[str]] = {}
+    for _asig, usr, pz in asig_res.all():
+        crew_by_pozo.setdefault(pz.id, []).append(_serialize_usuario(usr))
+        active_pozos_by_user.setdefault(usr.id, []).append(pz.codigo)
+
+    pozos_summary: list[dict] = []
+    for p in pozos:
+        turno = turnos_by_pozo.get(p.id)
+        ev_list = eventos_by_turno.get(turno.id, []) if turno else []
+        al_list = alertas_by_turno.get(turno.id, []) if turno else []
+        npt_minutos = sum(ev.npt_minutos for ev in ev_list)
+        npt_usd = npt_minutos * NPT_USD_PER_MIN
+        riesgo_global, riesgo_motivo = _compute_global_risk(al_list, ev_list)
+        pozos_summary.append(
+            {
+                "id": p.id,
+                "turno_id": turno.id if turno else p.id,
+                "codigo": p.codigo,
+                "nombre": p.nombre,
+                "set_activo": p.set_activo,
+                "etapa_actual": p.etapa_actual,
+                "estado": p.estado,
+                "fecha_cierre": p.fecha_cierre.isoformat() if p.fecha_cierre else None,
+                "npt_minutos": npt_minutos,
+                "npt_usd": npt_usd,
+                "riesgo_global": riesgo_global,
+                "riesgo_motivo": riesgo_motivo,
+                "total_eventos": len(ev_list),
+                "total_alertas": len(al_list),
+                "asignados": crew_by_pozo.get(p.id, []),
+            }
+        )
+
+    users_res = await db.execute(
+        select(Usuario)
+        .where(Usuario.rol.in_(["SUPERVISOR", "HSE"]))
+        .order_by(Usuario.rol.desc(), Usuario.nombre.asc())
+    )
+    usuarios_asignables = [
+        {
+            **_serialize_usuario(u),
+            "pozos_activos": active_pozos_by_user.get(u.id, []),
+        }
+        for u in users_res.scalars().all()
+    ]
+
+    return {
+        "pozos": pozos_summary,
+        "usuarios": usuarios_asignables,
+    }
+
+
+@app.post("/api/admin/pozos")
+async def admin_create_pozo(
+    payload: CreatePozoRequest,
+    _admin: Usuario = Depends(require_gerencia),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    codigo_norm = payload.codigo.strip().upper()
+    existing = await db.execute(select(Pozo).where(Pozo.codigo == codigo_norm))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail=f"Ya existe un pozo con código {codigo_norm}.")
+
+    pozo = Pozo(
+        codigo=codigo_norm,
+        nombre=payload.nombre.strip(),
+        set_activo=payload.set_activo.strip().upper(),
+        etapa_actual=payload.etapa_actual,
+        estado="ACTIVO",
+        fecha_cierre=None,
+    )
+    db.add(pozo)
+    await db.flush()
+
+    turno = Turno(
+        pozo_id=pozo.id,
+        pozo=pozo.codigo,
+        set_fractura=pozo.set_activo,
+        etapa_actual=pozo.etapa_actual,
+        activo=True,
+    )
+    db.add(turno)
+    await db.commit()
+    await db.refresh(pozo)
+    await db.refresh(turno)
+
+    return {
+        "status": "ok",
+        "pozo": {
+            "id": pozo.id,
+            "turno_id": turno.id,
+            "codigo": pozo.codigo,
+            "nombre": pozo.nombre,
+            "set_activo": pozo.set_activo,
+            "etapa_actual": pozo.etapa_actual,
+            "estado": pozo.estado,
+            "fecha_cierre": None,
+        },
+    }
+
+
+@app.post("/api/admin/pozos/{pozo_id}/cerrar")
+async def admin_close_pozo(
+    pozo_id: int,
+    _admin: Usuario = Depends(require_gerencia),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    pozo = await db.get(Pozo, pozo_id)
+    if not pozo:
+        raise HTTPException(status_code=404, detail="Pozo no encontrado.")
+    if pozo.estado == "CERRADO":
+        raise HTTPException(status_code=400, detail="El pozo ya se encuentra cerrado.")
+
+    pozo.estado = "CERRADO"
+    pozo.fecha_cierre = _utcnow()
+
+    turnos_res = await db.execute(select(Turno).where(Turno.pozo_id == pozo.id))
+    for turno in turnos_res.scalars().all():
+        turno.activo = False
+
+    # Libera asignaciones activas preservándolas como historial (activa=False)
+    asig_res = await db.execute(
+        select(AsignacionPozo).where(
+            AsignacionPozo.pozo_id == pozo.id,
+            AsignacionPozo.activa.is_(True),
+        )
+    )
+    liberadas = 0
+    for asig in asig_res.scalars().all():
+        asig.activa = False
+        liberadas += 1
+
+    await db.commit()
+    await db.refresh(pozo)
+
+    return {
+        "status": "ok",
+        "pozo_id": pozo.id,
+        "codigo": pozo.codigo,
+        "estado": pozo.estado,
+        "fecha_cierre": pozo.fecha_cierre.isoformat() if pozo.fecha_cierre else None,
+        "asignaciones_liberadas": liberadas,
+    }
+
+
+@app.post("/api/admin/asignaciones")
+async def admin_assign_users(
+    payload: AssignUsersRequest,
+    _admin: Usuario = Depends(require_gerencia),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    pozo = await db.get(Pozo, payload.pozo_id)
+    if not pozo:
+        raise HTTPException(status_code=404, detail="Pozo no encontrado.")
+    if pozo.estado != "ACTIVO":
+        raise HTTPException(
+            status_code=400,
+            detail="Solo se puede asignar cuadrilla o HSE a pozos en estado ACTIVO.",
+        )
+
+    target_ids: list[int] = []
+    if payload.usuario_ids:
+        target_ids.extend(payload.usuario_ids)
+    if payload.usuario_id is not None and payload.usuario_id not in target_ids:
+        target_ids.append(payload.usuario_id)
+    if not target_ids:
+        raise HTTPException(status_code=400, detail="Seleccioná al menos un usuario para asignar.")
+
+    reassigned_notes: list[str] = []
+
+    for uid in target_ids:
+        usuario = await db.get(Usuario, uid)
+        if not usuario:
+            raise HTTPException(status_code=404, detail=f"Usuario {uid} no encontrado.")
+        if usuario.rol == "GERENCIA":
+            continue
+
+        # Regla clave para SUPERVISOR: máximo 1 pozo activo simultáneo
+        if usuario.rol == "SUPERVISOR":
+            prev_res = await db.execute(
+                select(AsignacionPozo, Pozo)
+                .join(Pozo, AsignacionPozo.pozo_id == Pozo.id)
+                .where(
+                    AsignacionPozo.usuario_id == usuario.id,
+                    AsignacionPozo.pozo_id != pozo.id,
+                    AsignacionPozo.activa.is_(True),
+                )
+            )
+            for prev_asig, prev_pozo in prev_res.all():
+                prev_asig.activa = False
+                reassigned_notes.append(
+                    f"{usuario.nombre} pasó de {prev_pozo.codigo} (historial) a {pozo.codigo}."
+                )
+
+        existing_res = await db.execute(
+            select(AsignacionPozo).where(
+                AsignacionPozo.usuario_id == usuario.id,
+                AsignacionPozo.pozo_id == pozo.id,
+            )
+        )
+        existing = existing_res.scalar_one_or_none()
+        if existing:
+            existing.activa = True
+        else:
+            db.add(AsignacionPozo(usuario_id=usuario.id, pozo_id=pozo.id, activa=True))
+
+    await db.commit()
+    crew = await _get_well_crew(db, pozo.id)
+
+    return {
+        "status": "ok",
+        "pozo_id": pozo.id,
+        "codigo": pozo.codigo,
+        "cuadrilla_activa": crew,
+        "reasignaciones": reassigned_notes,
     }
