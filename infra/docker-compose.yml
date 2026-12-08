@@ -1,6 +1,7 @@
 services:
   db:
     image: pgvector/pgvector:pg17
+    container_name: cheraul_db
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
@@ -16,14 +17,20 @@ services:
       start_period: 10s
     security_opt:
       - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     networks:
       - cheraul_net
 
   backend:
-    build: ../backend
+    build:
+      context: ../backend
+    container_name: cheraul_back
     restart: unless-stopped
-    ports:
-      - "8000:8000"
+    expose:
+      - "8000"
     env_file:
       - .env
     volumes:
@@ -34,22 +41,39 @@ services:
         condition: service_healthy
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     networks:
       - cheraul_net
+      - proxy-net
 
   frontend:
-    build: ../frontend
+    build:
+      context: ../frontend
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+    container_name: cheraul_front
     restart: unless-stopped
-    ports:
-      - "3000:3000"
+    expose:
+      - "3000"
     env_file:
       - .env
     depends_on:
       - backend
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     networks:
-      - cheraul_net
+      - proxy-net
 
 volumes:
   pgdata:
@@ -57,3 +81,6 @@ volumes:
 networks:
   cheraul_net:
     driver: bridge
+    internal: true
+  proxy-net:
+    external: true
