@@ -1,0 +1,49 @@
+{
+  "turno": {
+    "pozo": "PAD-AGUADA-PICHANA-04",
+    "set_fractura": "SET-04",
+    "etapa_actual": 16
+  },
+  "eventos": [
+    {
+      "usuario_rol": "Supervisor de Fractura",
+      "operador": "Martín Pereyra",
+      "mensaje_original": "Che Raúl, arrancando la etapa 16 en el SET-04 detectamos fuga en la válvula de retención de la línea 3 del manifold de alta. Aislamos la bomba, aplicamos bloqueo, purgamos a cero contra pileta, cambiamos el inserto y probamos hermeticidad a 9.500 psi sin novedades. Nos llevó 35 minutos de NPT.",
+      "resumen_tecnico": "Reemplazo correctivo de inserto en válvula check de línea 3 del manifold de alta presión (SET-04) por fuga al inicio de etapa 16. Se cumplió protocolo de aislamiento, LOTO, purga a 0 psi y prueba de hermeticidad a 9.500 psi con resultado satisfactorio.",
+      "categoria": "Energía",
+      "npt_minutos": 35,
+      "riesgo_viento_kmh": 32,
+      "estado_camino": "transitable_con_precaucion"
+    },
+    {
+      "usuario_rol": "Supervisor HSE",
+      "operador": "Luciana Benítez",
+      "mensaje_original": "Anotame esto Raúl: el anemómetro del pad registró ráfagas sostenidas de 58 km/h, así que frenamos el izaje de cajas y la descarga de arena en tolva por procedimiento hasta que baje por debajo de 50 km/h. El bombeo de la etapa 16 sigue normal.",
+      "resumen_tecnico": "Suspensión preventiva de izaje de cajas y descarga de arena en tolva por ráfagas de 58 km/h, superando el límite SOP de 55 km/h. El bombeo de etapa 16 continúa sin interrupción ni NPT asociado.",
+      "categoria": "HSE",
+      "npt_minutos": 0,
+      "riesgo_viento_kmh": 58,
+      "estado_camino": "transitable_con_precaucion"
+    },
+    {
+      "usuario_rol": "Coordinador de Logística",
+      "operador": "Diego Morales",
+      "mensaje_original": "Raúl, ojo que en tolva nos quedan 140 toneladas de arena malla 100 y las dos bateas de reposición quedaron retenidas en el km 4 del camino de ripio por barro y huella profunda tras la lluvia de anoche. Si no repasa la motoniveladora antes de terminar la etapa 16, nos quedamos cortos para la 17.",
+      "resumen_tecnico": "Stock crítico de arena en tolva (140 tn de malla 100, por debajo del mínimo requerido para etapa 17). Dos bateas retenidas en km 4 del acceso de ripio por barro y huella profunda; se solicitó motoniveladora para restablecer transitabilidad.",
+      "categoria": "Logística",
+      "npt_minutos": 0,
+      "riesgo_viento_kmh": 48,
+      "estado_camino": "restringido_barro_huella"
+    }
+  ],
+  "alertas": [
+    {
+      "eje": "Logística",
+      "severidad": "alta",
+      "titulo": "Riesgo de quiebre de stock de arena para etapa 17",
+      "descripcion": "El remanente en tolva (140 tn de malla 100) no alcanza a cubrir una etapa completa en SET-04 y las bateas de reposición permanecen retenidas en el km 4 del camino de ripio por barro y huella profunda, sumado a la pausa reciente de descarga por viento (58 km/h). Priorizar perfilado con motoniveladora y habilitación de acceso antes del cierre de etapa 16 para evitar NPT.",
+      "sop_relacionado": "Control de stock de arena por etapa en fractura hidráulica",
+      "estado": "activa"
+    }
+  ]
+}

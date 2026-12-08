@@ -1,0 +1,22 @@
+[
+  {
+    "titulo": "Límite de viento para izaje y descarga de arena en tolva",
+    "categoria": "HSE",
+    "contenido": "Toda maniobra de izaje de cajas de arena, posicionamiento con grúa o autoelevador y descarga neumática/gravitacional en tolva (sandking o silo) queda estrictamente suspendida cuando el anemómetro calibrado del pad registre ráfagas sostenidas superiores a 55 km/h. Entre 40 y 55 km/h se debe operar en alerta amarilla con señalero dedicado, verificación continua del anemómetro cada 15 minutos y aseguramiento de cargas en piso. Ante ráfagas mayores a 55 km/h, el supervisor HSE o el Company Man debe detener de inmediato el izaje, bajar la carga a nivel de suelo, despejar la zona roja y registrar la novedad en la bitácora del turno. La reanudación exige al menos 20 minutos continuos con lecturas por debajo de 50 km/h y autorización explícita del supervisor de turno."
+  },
+  {
+    "titulo": "Protocolo de aislamiento y purga en manifold de alta presión antes de cambiar válvulas",
+    "categoria": "Energía",
+    "contenido": "Antes de intervenir, desmontar o reemplazar cualquier válvula (plug valve, check valve o válvula de alivio) en el manifold de alta presión del set de fractura, es obligatorio aplicar el protocolo de Energía Cero y Bloqueo/Etiquetado (LOTO). Se debe: 1) Detener y desacoplar las bombas de la línea afectada con confirmación por radio en la cabina de fractura; 2) Cerrar y candadear las válvulas de aislamiento aguas arriba y aguas abajo; 3) Purgar completamente la línea hacia pileta o tanque de flowback verificando 0 psi en manómetro local calibrado y lectura en Data Van; 4) Confirmar ausencia de presión entrampada antes de aflojar uniones golpe (hammer unions). Queda prohibido golpear uniones bajo presión o realizar reemplazos sin permiso de trabajo en frío validado. Al finalizar el montaje, ejecutar prueba de hermeticidad escalonada hasta la presión máxima de trabajo antes de retomar bombeo."
+  },
+  {
+    "titulo": "Control de stock de arena por etapa en fractura hidráulica",
+    "categoria": "Logística",
+    "contenido": "Para evitar cortes de bombeo y tiempos no productivos (NPT) durante la estimulación, el pad debe mantener un stock operativo mínimo en tolva y playa equivalente a 1,5 etapas completas antes de iniciar el bombeo de una nueva etapa (referencia estándar: 220 a 260 toneladas por etapa entre malla 100 y 40/70, según programa de fractura). El coordinador de logística y el supervisor de fractura deben conciliar el remanente real en tolva al cierre de cada etapa y cruzarlo con el ETA de las bateas en tránsito. Si el stock proyectado para la etapa siguiente cae por debajo de 1 etapa completa o existen demoras en ruta superiores a 60 minutos, se debe emitir alerta temprana a Logística y al Company Man para reprogramar ingresos o habilitar reserva de contingencia en pad."
+  },
+  {
+    "titulo": "Restricción de tránsito pesado en caminos de ripio por barro o huella profunda",
+    "categoria": "HSE",
+    "contenido": "El tránsito de transporte pesado (bateas de arena, camiones tanque, equipos de servicio y carretones) por caminos internos de ripio hacia el pad queda restringido cuando las precipitaciones o el alto flujo vehicular generen barro suelto, pérdida de tracción o huellas profundas superiores a 15 cm. Ante estas condiciones, ningún convoy pesado puede ingresar sin evaluación previa de la patrulla vial o supervisión de campo, verificación de doble tracción/cadenas según corresponda y velocidad máxima reducida a 30 km/h. Si el estado del camino implica riesgo de encajamiento, deslizamiento lateral o bloqueo de la traza principal de emergencias, se suspenderá el ingreso de bateas hasta completar el perfilado y compactación con motoniveladora y emitir el apto de transitabilidad."
+  }
+]

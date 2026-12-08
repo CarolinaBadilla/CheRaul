@@ -1,47 +1,69 @@
-# 🛢️ Vaca Muerta Ops-Bridge (Edge IoT + IA)
+# 🛢️ Che Raúl — Copiloto Operativo Inteligente para Vaca Muerta
 
-**Sistema ciberfísico de detección temprana de desvíos operativos, logísticos y de seguridad (HSE) en operaciones de fractura hidráulica.**
+**Asistente conversacional y motor de detección temprana de desvíos operativos, logísticos y de seguridad (HSE) para operaciones de fractura hidráulica.**
 
 ---
 
 ## 🎯 El Problema
-Durante las operaciones de completación en Vaca Muerta, el tiempo no productivo (**NPT**) cuesta miles de dólares por hora. Actualmente, la información crítica del turno queda aislada en **partes operativos en texto libre** (PDFs, reportes escritos) que no se cruzan en tiempo real con la telemetría física de locación ni con el estado de la cadena de suministro.
+En operaciones de completación en Vaca Muerta, el conocimiento crítico del turno suele quedar fragmentado entre **partes operativos formales** y comentarios informales que los supervisores intercambian de palabra durante el cambio de guardia. 
 
-Un micro-desvío no detectado (ej. mayor consumo real de arena, demora de tolvas por barro en accesos o ráfagas de viento) provoca un efecto dominó que detiene el set de fractura o genera incidentes viales.
+Cuando falta contexto técnico (ej. qué válvula específica se intervino, qué bomba levantó temperatura o cuánta arena real queda en tolva), se pierde trazabilidad entre turnos, se retrasan los relevos y aumentan los riesgos operativos y viales.
 
-## 💡 La Solución
-**Ops-Bridge** conecta el campo físico con un motor de Inteligencia Artificial para detectar contradicciones y riesgos cruzados antes de que ocurra una parada o incidente, integrando los tres ejes clave de la operación:
+## 💡 La Solución: "Che Raúl"
+**Che Raúl** es un copiloto de campo diseñado para capturar, estructurar y cruzar la información operativa en tiempo real mediante lenguaje natural (texto y dictado por voz):
 
-1. **⚡ Energía (E35 - Reconstrucción de Eventos):** Extrae entidades de los partes operativos mediante LLMs con salida estructurada, reconstruyendo la línea de tiempo real del pozo y cuantificando tiempos perdidos ocultos.
-2. **🚚 Logística (L07 + L02 - Abastecimiento de Arena):** Cruza el consumo físico medido en el silo/tolva con el stock reportado y las demoras en ruta para alertar quiebres de stock con horas de anticipación.
-3. **🦺 HSE (H02 + H17 - Prevención en Tiempo Real):** Detecta condiciones inseguras reportadas informalmente (fatiga, estado de caminos) y las valida contra sensores ambientales en locación (viento/temperatura).
+1. **🎙️ Captura Conversacional con Contextualización Activa:** Los supervisores reportan novedades oralmente o por texto. Si el reporte es ambiguo (ej. *"cambiamos una válvula en el manifold"*), Che Raúl **repregunta automáticamente** para completar el dato crítico (*¿qué set de fractura?, ¿válvula de alta o baja?, ¿quedó purgada?*).
+2. **🧠 Memoria Operativa y Consulta entre Turnos (RAG):** Cualquier supervisor entrante o ingeniero senior puede consultarle a Che Raúl qué ocurrió en el pozo, qué pasos se siguieron, qué piezas se intervinieron y qué procedimientos aplican.
+3. **🚨 Alertas Cruzadas (Energía · Logística · HSE):** Analiza cada reporte en segundo plano para detectar micro-desvíos ocultos y disparar alertas preventivas (ej. quiebre de stock de arena por demora en ruta, o restricción de tránsito por viento/barro).
+4. **📸 Evidencia Visual en Bitácora:** Permite adjuntar fotografías de campo (estado de caminos, manómetros, intervenciones) asociadas directamente al evento del turno.
+5. **📡 Módulo IoT Ready (Arquitectura Extensible):** Endpoint preparado para ingestar telemetría de sensores de campo (presión, nivel de silo, viento) y cruzarla con los reportes humanos.
 
 ---
 
-## 🏗️ Arquitectura del Sistema
+## 🏗️ Arquitectura y Stack Tecnológico (Low-Cost / High-Speed)
 
-* **Edge Node (Electrónica / IoT):** Microcontrolador **ESP32** con sensor ultrasónico (`HC-SR04`) para medición continua del nivel de arena en silo, sensores ambientales/analógicos (viento y presión de línea), display OLED local y baliza física de alerta bidireccional.
-* **Backend & Motor IA:** API en **Python (FastAPI)** integrada con **OpenRouter** (`DeepSeek / Gemini Flash`) utilizando *Structured Outputs* (JSON Schema estricto) + motor de reglas de correlación cruzada.
-* **Frontend & Copiloto:** Dashboard operativo en tiempo real con alertas por eje y buscador semántico (RAG) sobre el historial de turnos.
+* **Frontend:** Next.js / React + Tailwind CSS (Chatbox con dictado por voz nativo vía Web Speech API, galería de fotos de turno y panel de alertas por eje).
+* **Backend:** Python + FastAPI (gestión de sesiones, motor de reglas de alerta y endpoints REST para sensores).
+* **Motor de IA (OpenRouter):**
+  * **Extracción y Alertas en segundo plano:** `qwen/qwen3.7-flash` o `deepseek/deepseek-v4-flash` (costo ultra bajo, salida JSON estricta).
+  * **Chat Conversacional y Contextualización:** `google/gemini-2.5-flash` (razonamiento rápido en español técnico y manejo de historial).
+* **Base de Datos:** SQLite / PostgreSQL (bitácora de eventos, entidades estructuradas y evidencias).
 
 ---
 
 ## 📁 Estructura del Proyecto
 
-* `backend/` — API FastAPI, motor de reglas y pipeline de extracción LLM
-* `frontend/` — Dashboard web y visualización de alertas en vivo
-* `data/` — Dataset de partes operativos simulados y esquemas JSON
-* `infra/` — Infraestructura de despliegue
+```text
+├── backend/           # API FastAPI, lógica de contextualización de Che Raúl y motor de alertas
+├── frontend/          # Interfaz conversacional (voz/texto), subida de fotos y tablero de alertas
+├── data/              # Procedimientos base (SOPs) y partes operativos de ejemplo
+└── iot_mock/          # Esquema y simulador de payload para sensores electrónicos
+```
 
 ---
 
-## 🚀 Inicio Rápido (Desarrollo)
+## 🚀 Instalación y Uso
 
 ```bash
-# Clonar el repositorio
+# 1. Clonar el repositorio
 git clone [https://github.com/CarolinaBadilla/CheRaul.git](https://github.com/CarolinaBadilla/CheRaul.git)
-cd vaca-muerta-ops-bridge
+cd CheRaul
 
-# Configurar variables de entorno
+# 2. Configurar variables de entorno
 cp .env.example .env
-# Agregar OPENROUTER_API_KEY en el archivo .env
+
+# 3. Levantar Backend (FastAPI)
+cd backend
+pip install -r requirements.txt
+uvicorn main:app --reload
+
+# 4. Levantar Frontend
+cd ../frontend
+npm install
+npm run dev
+```
+
+---
+
+## 👥 Equipo
+Desarrollado para el **Hackathon Oil & Gas (Energía · Logística · HSE)**.
