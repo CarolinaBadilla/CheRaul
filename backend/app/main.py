@@ -25,22 +25,33 @@ from app.security import UPLOAD_DIR, compute_hash, validate_and_save_image, veri
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 NPT_USD_PER_MIN = 85
 HSE_WARNING_KEYWORDS = ("suspensión", "suspension", "viento", "58 km/h", "barro")
+AXIS_DISPLAY_LABELS = {
+    "HSE": "HSE",
+    "LOGISTICA": "LOGÍSTICA",
+    "ENERGIA": "ENERGÍA",
+}
 
 
-def _compute_hse_risk(alertas: list[Alerta], eventos: list[Evento]) -> str:
-    hse_severities = {al.severidad for al in alertas if al.eje == "HSE"}
-    if "ROJA" in hse_severities:
-        return "ROJO"
-    if "AMARILLA" in hse_severities:
-        return "AMARILLO"
+def _compute_global_risk(alertas: list[Alerta], eventos: list[Evento]) -> tuple[str, str]:
+    ordered_alertas = sorted(alertas, key=lambda al: al.id or 0, reverse=True)
+
+    for al in ordered_alertas:
+        if al.severidad == "ROJA":
+            eje_label = AXIS_DISPLAY_LABELS.get(al.eje, al.eje)
+            return "ROJO", f"ROJO · ALERTA CRÍTICA EN {eje_label}"
+
+    for al in ordered_alertas:
+        if al.severidad == "AMARILLA":
+            eje_label = AXIS_DISPLAY_LABELS.get(al.eje, al.eje)
+            return "AMARILLO", f"AMARILLO · PRECAUCIÓN EN {eje_label}"
 
     for ev in eventos:
         if ev.categoria == "HSE":
             combined = f"{ev.mensaje_original} {ev.resumen_tecnico}".lower()
             if any(keyword in combined for keyword in HSE_WARNING_KEYWORDS):
-                return "AMARILLO"
+                return "AMARILLO", "AMARILLO · PRECAUCIÓN OPERATIVA HSE"
 
-    return "VERDE"
+    return "VERDE", "VERDE · OPERACIÓN NORMAL"
 
 
 @asynccontextmanager
@@ -335,14 +346,16 @@ async def dashboard(turno_id: int, db: AsyncSession = Depends(get_db)) -> dict:
 
     npt_minutos = sum(ev.npt_minutos for ev in eventos)
     npt_usd = npt_minutos * NPT_USD_PER_MIN
-    riesgo_hse = _compute_hse_risk(alertas, eventos)
+    riesgo_global, riesgo_motivo = _compute_global_risk(alertas, eventos)
 
     return {
         "turno": _serialize_turno(turno),
         "kpis": {
             "npt_minutos": npt_minutos,
             "npt_usd": npt_usd,
-            "riesgo_hse": riesgo_hse,
+            "riesgo_hse": riesgo_global,
+            "riesgo_global": riesgo_global,
+            "riesgo_motivo": riesgo_motivo,
         },
         "eventos": [_serialize_evento(ev) for ev in eventos],
         "alertas": [_serialize_alerta(al) for al in alertas],
@@ -369,7 +382,7 @@ async def handover_report(turno_id: int, db: AsyncSession = Depends(get_db)) -> 
 
     npt_minutos = sum(ev.npt_minutos for ev in eventos)
     npt_usd = npt_minutos * NPT_USD_PER_MIN
-    riesgo_hse = _compute_hse_risk(alertas, eventos)
+    _riesgo_global, riesgo_motivo = _compute_global_risk(alertas, eventos)
 
     md = [
         f"# Parte de Relevo Gerencial — {turno.pozo}",
@@ -377,7 +390,7 @@ async def handover_report(turno_id: int, db: AsyncSession = Depends(get_db)) -> 
         f"- **Set de Fractura:** {turno.set_fractura}",
         f"- **Etapa Actual:** {turno.etapa_actual}",
         f"- **NPT Acumulado:** {npt_minutos} min (Impacto estimado: USD {npt_usd:,})",
-        f"- **Semáforo HSE:** {riesgo_hse}",
+        f"- **Estado Operativo y Riesgo:** {riesgo_motivo}",
         "",
         "## Alertas Activas",
     ]

@@ -159,7 +159,7 @@ export default function AudioRecorder({
         className={`flex h-12 min-w-[3.25rem] items-center justify-center gap-2 rounded-xl px-4 text-sm font-bold transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${
           isRecording
             ? "animate-pulse bg-red-600 text-[#F5F3EA] shadow-lg shadow-red-600/30 hover:bg-red-500"
-            : "bg-[#A3F700] text-[#06261E] shadow-lg shadow-[#A3F700]/20 hover:bg-[#b5ff2e]"
+            : "bg-[#A3F700] text-[#090D16] shadow-lg shadow-[#A3F700]/20 hover:bg-[#b5ff2e]"
         }`}
       >
         {isProcessing ? (
