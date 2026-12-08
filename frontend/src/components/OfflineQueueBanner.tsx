@@ -170,8 +170,8 @@ export default function OfflineQueueBanner({
   }
 
   return (
-    <div className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-amber-300">
-      <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 text-xs sm:text-sm">
+    <div className="border-b border-amber-400/35 bg-amber-500/15 px-4 py-2.5 text-amber-200">
+      <div className="mx-auto flex max-w-[1400px] items-center justify-between gap-3 text-xs sm:text-sm">
         <div className="flex items-center gap-2 font-medium">
           <WifiOff className="h-4 w-4 shrink-0 text-amber-400" />
           <span>

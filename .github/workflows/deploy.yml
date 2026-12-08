@@ -1,0 +1,49 @@
+name: Deploy Che Raul to VPS
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy via SSH with selective rebuild
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            set -e
+            cd ~/cheraul
+
+            OLD_COMMIT=$(git rev-parse HEAD)
+            git pull origin main
+            NEW_COMMIT=$(git rev-parse HEAD)
+
+            CHANGED_FILES=$(git diff --name-only "$OLD_COMMIT" "$NEW_COMMIT")
+            echo "Archivos modificados:"
+            echo "$CHANGED_FILES"
+
+            export DOCKER_BUILDKIT=1
+            export COMPOSE_DOCKER_CLI_BUILD=1
+
+            SERVICES=""
+            if echo "$CHANGED_FILES" | grep -q "^backend/"; then
+              SERVICES="$SERVICES backend"
+            fi
+            if echo "$CHANGED_FILES" | grep -q "^frontend/"; then
+              SERVICES="$SERVICES frontend"
+            fi
+
+            if [ -n "$SERVICES" ]; then
+              echo "Reconstruyendo solo:$SERVICES"
+              docker compose -f infra/docker-compose.yml --env-file infra/.env up -d --build --no-deps $SERVICES
+            else
+              echo "Sin cambios en contenedores, verificando estado..."
+              docker compose -f infra/docker-compose.yml --env-file infra/.env up -d
+            fi
+
+            docker image prune -f --filter "until=24h"

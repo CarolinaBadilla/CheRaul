@@ -156,10 +156,10 @@ export default function AudioRecorder({
         onClick={toggleRecording}
         disabled={disabled || isProcessing}
         aria-label={isRecording ? "Detener grabación de voz" : "Grabar reporte por voz"}
-        className={`flex h-12 min-w-[3.25rem] items-center justify-center gap-2 rounded-xl px-4 text-sm font-semibold text-white transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${
+        className={`flex h-12 min-w-[3.25rem] items-center justify-center gap-2 rounded-xl px-4 text-sm font-bold transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${
           isRecording
-            ? "animate-pulse bg-red-600 shadow-lg shadow-red-600/30 hover:bg-red-500"
-            : "bg-emerald-600 shadow-lg shadow-emerald-600/25 hover:bg-emerald-500"
+            ? "animate-pulse bg-red-600 text-[#F5F3EA] shadow-lg shadow-red-600/30 hover:bg-red-500"
+            : "bg-[#A3F700] text-[#06261E] shadow-lg shadow-[#A3F700]/20 hover:bg-[#b5ff2e]"
         }`}
       >
         {isProcessing ? (

@@ -2,10 +2,21 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --brand-bg: #06261E;
+  --brand-surface: #0B352A;
+  --brand-border: #164D3E;
+  --brand-accent: #A3F700;
+  --brand-cream: #F5F3EA;
+  --brand-muted: #9DB8AF;
+}
+
 @layer base {
   html,
   body {
-    @apply bg-zinc-950 text-zinc-100 antialiased;
+    background-color: var(--brand-bg);
+    color: var(--brand-cream);
+    @apply antialiased;
   }
 }
 
@@ -15,16 +26,16 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: #09090b;
+  background: #06261E;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #27272a;
+  background: #164D3E;
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #3f3f46;
+  background: #236B57;
 }
 
 @media print {

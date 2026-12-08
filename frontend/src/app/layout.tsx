@@ -2,16 +2,16 @@ import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Che Raúl · Vaca Muerta Ops",
+  title: "Che, Raúl · Vaca Muerta Ops",
   description:
-    "Copiloto operativo inteligente de campo y detección temprana de desvíos para Vaca Muerta.",
+    "Pase de turno por pozo. Un turno termina. La operación continúa.",
 };
 
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   maximumScale: 1,
-  themeColor: "#09090b",
+  themeColor: "#06261E",
 };
 
 export default function RootLayout({
@@ -21,7 +21,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="es" className="dark">
-      <body className="min-h-screen bg-zinc-950 text-zinc-100 selection:bg-emerald-500/30 selection:text-emerald-200">
+      <body className="min-h-screen bg-[#06261E] text-[#F5F3EA] selection:bg-[#A3F700]/30 selection:text-[#A3F700]">
         {children}
       </body>
     </html>
