@@ -1,17 +1,25 @@
 import asyncio
+import io
 import json
 import os
+import re
 import unicodedata
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
+from xml.sax.saxutils import escape as xml_escape
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -96,7 +104,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Demo-Pin", "X-User-Legajo", "X-User-Pin"],
 )
 
@@ -146,6 +154,21 @@ class AssignUsersRequest(BaseModel):
     pozo_id: int
     usuario_id: int | None = None
     usuario_ids: list[int] | None = None
+
+
+class UpdateProfileRequest(BaseModel):
+    nombre: str | None = Field(default=None, min_length=2, max_length=120)
+    cargo: str | None = Field(default=None, min_length=2, max_length=120)
+    pin_actual: str | None = Field(default=None, min_length=4, max_length=8)
+    pin_nuevo: str | None = Field(default=None, min_length=4, max_length=8)
+
+
+class UpdatePozoRequest(BaseModel):
+    codigo: str | None = Field(default=None, min_length=3, max_length=64)
+    nombre: str | None = Field(default=None, min_length=3, max_length=160)
+    set_activo: str | None = Field(default=None, min_length=2, max_length=64)
+    etapa_actual: int | None = Field(default=None, ge=1, le=200)
+    integrantes_ids: list[int] | None = None
 
 
 def _normalize_category(value: str) -> str:
@@ -1011,6 +1034,397 @@ async def handover_report(
     return {"markdown": markdown}
 
 
+def _pdf_safe_text(value: str) -> str:
+    text_val = (value or "").replace("—", "-").replace("–", "-")
+    encoded = text_val.encode("latin-1", "ignore").decode("latin-1")
+    return xml_escape(encoded)
+
+
+def _build_well_pdf(
+    pozo: Pozo,
+    user: Usuario,
+    eventos: list[Evento],
+    alertas: list[Alerta],
+    npt_minutos: int,
+    npt_usd: int,
+    riesgo_global: str,
+    riesgo_motivo: str,
+) -> bytes:
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        leftMargin=14 * mm,
+        rightMargin=14 * mm,
+        topMargin=14 * mm,
+        bottomMargin=14 * mm,
+        title=f"Informe Che, Raúl - {pozo.codigo}",
+    )
+
+    styles = getSampleStyleSheet()
+    style_title = ParagraphStyle(
+        "CRTitle",
+        parent=styles["Heading1"],
+        fontName="Helvetica-Bold",
+        fontSize=16,
+        leading=20,
+        textColor=colors.HexColor("#F5F3EA"),
+    )
+    style_subtitle = ParagraphStyle(
+        "CRSub",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=9.5,
+        leading=13,
+        textColor=colors.HexColor("#A3F700"),
+    )
+    style_meta = ParagraphStyle(
+        "CRMeta",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=8.5,
+        leading=12,
+        textColor=colors.HexColor("#D1D5DB"),
+        alignment=2,
+    )
+    style_section = ParagraphStyle(
+        "CRSec",
+        parent=styles["Heading2"],
+        fontName="Helvetica-Bold",
+        fontSize=10.5,
+        leading=14,
+        textColor=colors.HexColor("#0B0D11"),
+        spaceBefore=10,
+        spaceAfter=5,
+    )
+    style_cell = ParagraphStyle(
+        "CRCell",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=8.5,
+        leading=11.5,
+        textColor=colors.HexColor("#111827"),
+    )
+    style_cell_bold = ParagraphStyle(
+        "CRCellBold",
+        parent=style_cell,
+        fontName="Helvetica-Bold",
+    )
+    style_cell_mono = ParagraphStyle(
+        "CRCellMono",
+        parent=style_cell,
+        fontName="Courier",
+        fontSize=7.5,
+        leading=10,
+    )
+
+    emit_dt = _utcnow().strftime("%d/%m/%Y %H:%M UTC")
+    story: list = []
+
+    # Encabezado corporativo
+    header_table = Table(
+        [
+            [
+                [
+                    Paragraph("Che, Raúl · Vaca Muerta Ops", style_title),
+                    Paragraph(
+                        _pdf_safe_text(
+                            f"Informe Operativo y Trazabilidad · {pozo.codigo} ({pozo.estado})"
+                        ),
+                        style_subtitle,
+                    ),
+                ],
+                Paragraph(
+                    _pdf_safe_text(
+                        f"<b>Emitido por:</b> {user.nombre}<br/>"
+                        f"<b>Cargo:</b> {user.cargo}<br/>"
+                        f"<b>Fecha:</b> {emit_dt}"
+                    ),
+                    style_meta,
+                ),
+            ]
+        ],
+        colWidths=[116 * mm, 66 * mm],
+    )
+    header_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#0B0D11")),
+                ("LINEBELOW", (0, 0), (-1, -1), 2.5, colors.HexColor("#A3F700")),
+                ("TOPPADDING", (0, 0), (-1, -1), 10),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
+                ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ]
+        )
+    )
+    story.append(header_table)
+    story.append(Spacer(1, 5 * mm))
+
+    # Datos del pozo
+    pozo_info = Paragraph(
+        _pdf_safe_text(
+            f"<b>Pozo:</b> {pozo.codigo} - {pozo.nombre} &nbsp;|&nbsp; "
+            f"<b>Set Activo:</b> {pozo.set_activo} &nbsp;|&nbsp; "
+            f"<b>Etapa Actual:</b> {pozo.etapa_actual}"
+        ),
+        style_cell,
+    )
+    story.append(pozo_info)
+    story.append(Spacer(1, 3 * mm))
+
+    # Resumen de KPIs
+    story.append(Paragraph("1. RESUMEN DE KPIs Y ESTADO OPERATIVO", style_section))
+    risk_bg = (
+        colors.HexColor("#FEE2E2")
+        if riesgo_global == "ROJO"
+        else colors.HexColor("#FEF3C7")
+        if riesgo_global == "AMARILLO"
+        else colors.HexColor("#ECFCCB")
+    )
+    kpi_table = Table(
+        [
+            [
+                Paragraph("<b>NPT Acumulado</b>", style_cell_bold),
+                Paragraph("<b>Impacto Estimado</b>", style_cell_bold),
+                Paragraph("<b>Estado Operativo y Riesgo</b>", style_cell_bold),
+                Paragraph("<b>Eventos</b>", style_cell_bold),
+                Paragraph("<b>Alertas</b>", style_cell_bold),
+            ],
+            [
+                Paragraph(f"<b>{npt_minutos} min</b>", style_cell_bold),
+                Paragraph(f"<b>USD {npt_usd:,}</b>", style_cell_bold),
+                Paragraph(_pdf_safe_text(riesgo_motivo), style_cell_bold),
+                Paragraph(str(len(eventos)), style_cell),
+                Paragraph(str(len(alertas)), style_cell),
+            ],
+        ],
+        colWidths=[28 * mm, 32 * mm, 82 * mm, 20 * mm, 20 * mm],
+    )
+    kpi_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F5F3EA")),
+                ("BACKGROUND", (2, 1), (2, 1), risk_bg),
+                ("GRID", (0, 0), (-1, -1), 0.6, colors.HexColor("#CBD5E1")),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ]
+        )
+    )
+    story.append(kpi_table)
+    story.append(Spacer(1, 4 * mm))
+
+    # Tabla de Alertas Activas
+    story.append(Paragraph(f"2. ALERTAS ACTIVAS ({len(alertas)})", style_section))
+    if alertas:
+        al_rows = [
+            [
+                Paragraph("<b>Eje</b>", style_cell_bold),
+                Paragraph("<b>Severidad</b>", style_cell_bold),
+                Paragraph("<b>Detalle de la Alerta</b>", style_cell_bold),
+                Paragraph("<b>Hora UTC</b>", style_cell_bold),
+            ]
+        ]
+        for al in alertas:
+            ts = al.created_at.strftime("%H:%M") if al.created_at else "-"
+            al_rows.append(
+                [
+                    Paragraph(_pdf_safe_text(al.eje), style_cell_bold),
+                    Paragraph(_pdf_safe_text(al.severidad), style_cell_bold),
+                    Paragraph(
+                        f"<b>{_pdf_safe_text(al.titulo)}</b><br/>{_pdf_safe_text(al.descripcion)}",
+                        style_cell,
+                    ),
+                    Paragraph(ts, style_cell),
+                ]
+            )
+        al_table = Table(al_rows, colWidths=[24 * mm, 24 * mm, 114 * mm, 20 * mm], repeatRows=1)
+        al_styles = [
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F5F3EA")),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ]
+        for idx, al in enumerate(alertas, start=1):
+            row_tint = (
+                colors.HexColor("#FEF2F2")
+                if al.severidad == "ROJA"
+                else colors.HexColor("#FFFBEB")
+            )
+            al_styles.append(("BACKGROUND", (0, idx), (-1, idx), row_tint))
+        al_table.setStyle(TableStyle(al_styles))
+        story.append(al_table)
+    else:
+        story.append(Paragraph("Sin alertas registradas en este pozo.", style_cell))
+
+    story.append(Spacer(1, 4 * mm))
+
+    # Bitácora cronológica con trazabilidad SHA-256
+    story.append(
+        Paragraph(f"3. BITÁCORA CRONOLÓGICA Y TRAZABILIDAD SHA-256 ({len(eventos)})", style_section)
+    )
+    if eventos:
+        ev_rows = [
+            [
+                Paragraph("<b>#</b>", style_cell_bold),
+                Paragraph("<b>Hora</b>", style_cell_bold),
+                Paragraph("<b>Cat.</b>", style_cell_bold),
+                Paragraph("<b>Operador</b>", style_cell_bold),
+                Paragraph("<b>Resumen Técnico</b>", style_cell_bold),
+                Paragraph("<b>NPT</b>", style_cell_bold),
+                Paragraph("<b>SHA-256</b>", style_cell_bold),
+            ]
+        ]
+        for idx, ev in enumerate(eventos, start=1):
+            ts = ev.created_at.strftime("%H:%M") if ev.created_at else "-"
+            ev_rows.append(
+                [
+                    Paragraph(str(idx), style_cell),
+                    Paragraph(ts, style_cell),
+                    Paragraph(_pdf_safe_text(ev.categoria), style_cell_bold),
+                    Paragraph(_pdf_safe_text(ev.operador), style_cell),
+                    Paragraph(_pdf_safe_text(ev.resumen_tecnico), style_cell),
+                    Paragraph(f"{ev.npt_minutos}m", style_cell),
+                    Paragraph(_pdf_safe_text(ev.hash_integridad), style_cell_mono),
+                ]
+            )
+        ev_table = Table(
+            ev_rows,
+            colWidths=[8 * mm, 14 * mm, 20 * mm, 28 * mm, 74 * mm, 12 * mm, 26 * mm],
+            repeatRows=1,
+        )
+        ev_table.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F5F3EA")),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+                    ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ]
+            )
+        )
+        story.append(ev_table)
+    else:
+        story.append(Paragraph("Sin eventos registrados en la bitácora.", style_cell))
+
+    # Sello global de integridad
+    digest_source = "|".join(
+        [pozo.codigo, str(pozo.etapa_actual), str(npt_minutos)]
+        + [ev.hash_integridad for ev in eventos]
+    )
+    seal = compute_hash(digest_source)
+    story.append(Spacer(1, 6 * mm))
+    story.append(
+        Paragraph(
+            _pdf_safe_text(
+                f"<b>Sello de Integridad del Parte (SHA-256):</b> {seal} &nbsp;|&nbsp; "
+                "Che, Raúl · Pase de turno por pozo · Un turno termina. La operación continúa."
+            ),
+            style_cell_mono,
+        )
+    )
+
+    doc.build(story)
+    return buf.getvalue()
+
+
+@app.get("/api/pozos/{pozo_id}/reporte.pdf")
+async def download_well_pdf(
+    pozo_id: int,
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    pozo, turno = await _resolve_pozo_and_turno(db, pozo_id=pozo_id, turno_id=pozo_id)
+    await _check_well_access(db, user, pozo, require_write=False)
+
+    eventos_res = await db.execute(
+        select(Evento)
+        .where(Evento.turno_id == turno.id)
+        .order_by(Evento.created_at.asc(), Evento.id.asc())
+    )
+    alertas_res = await db.execute(
+        select(Alerta)
+        .where(Alerta.turno_id == turno.id)
+        .order_by(Alerta.created_at.asc(), Alerta.id.asc())
+    )
+
+    eventos = list(eventos_res.scalars().all())
+    alertas = list(alertas_res.scalars().all())
+
+    npt_minutos = sum(ev.npt_minutos for ev in eventos)
+    npt_usd = npt_minutos * NPT_USD_PER_MIN
+    riesgo_global, riesgo_motivo = _compute_global_risk(alertas, eventos)
+
+    pdf_bytes = _build_well_pdf(
+        pozo=pozo,
+        user=user,
+        eventos=eventos,
+        alertas=alertas,
+        npt_minutos=npt_minutos,
+        npt_usd=npt_usd,
+        riesgo_global=riesgo_global,
+        riesgo_motivo=riesgo_motivo,
+    )
+
+    safe_code = re.sub(r"[^A-Za-z0-9_-]+", "_", pozo.codigo)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="Informe_CheRaul_{safe_code}.pdf"'
+        },
+    )
+
+
+@app.patch("/api/usuarios/me")
+async def update_my_profile(
+    payload: UpdateProfileRequest,
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    if payload.nombre is not None:
+        clean_name = payload.nombre.strip()
+        if len(clean_name) < 2:
+            raise HTTPException(status_code=400, detail="El nombre debe tener al menos 2 caracteres.")
+        user.nombre = clean_name
+
+    if payload.cargo is not None:
+        clean_cargo = payload.cargo.strip()
+        if len(clean_cargo) < 2:
+            raise HTTPException(status_code=400, detail="El cargo debe tener al menos 2 caracteres.")
+        user.cargo = clean_cargo
+
+    if payload.pin_nuevo is not None:
+        pin_nuevo = payload.pin_nuevo.strip()
+        if not pin_nuevo.isdigit() or not (4 <= len(pin_nuevo) <= 8):
+            raise HTTPException(status_code=400, detail="El nuevo PIN debe tener entre 4 y 8 dígitos.")
+        if not payload.pin_actual or not verify_pin_hash(
+            payload.pin_actual, user.legajo, user.pin_hash
+        ):
+            raise HTTPException(status_code=401, detail="El PIN actual es incorrecto.")
+        user.pin_hash = hash_pin(pin_nuevo, user.legajo)
+
+    await db.commit()
+    await db.refresh(user)
+
+    return {
+        "status": "ok",
+        "usuario": _serialize_usuario(user),
+    }
+
+
 @app.post("/api/seed-demo")
 async def seed_demo(
     user: Usuario = Depends(get_current_user),
@@ -1341,6 +1755,121 @@ async def admin_assign_users(
         "status": "ok",
         "pozo_id": pozo.id,
         "codigo": pozo.codigo,
+        "cuadrilla_activa": crew,
+        "reasignaciones": reassigned_notes,
+    }
+
+
+@app.patch("/api/admin/pozos/{pozo_id}")
+async def admin_update_pozo(
+    pozo_id: int,
+    payload: UpdatePozoRequest,
+    _admin: Usuario = Depends(require_gerencia),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    pozo = await db.get(Pozo, pozo_id)
+    if not pozo:
+        raise HTTPException(status_code=404, detail="Pozo no encontrado.")
+
+    if payload.codigo is not None:
+        codigo_norm = payload.codigo.strip().upper()
+        if codigo_norm != pozo.codigo:
+            dup = await db.execute(
+                select(Pozo).where(Pozo.codigo == codigo_norm, Pozo.id != pozo.id)
+            )
+            if dup.scalar_one_or_none():
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Ya existe otro pozo con el código {codigo_norm}.",
+                )
+            pozo.codigo = codigo_norm
+
+    if payload.nombre is not None:
+        pozo.nombre = payload.nombre.strip()
+
+    if payload.set_activo is not None:
+        pozo.set_activo = payload.set_activo.strip().upper()
+
+    if payload.etapa_actual is not None:
+        pozo.etapa_actual = payload.etapa_actual
+
+    # Sincronizar el turno asociado con los datos actualizados del pozo
+    turnos_res = await db.execute(select(Turno).where(Turno.pozo_id == pozo.id))
+    for turno in turnos_res.scalars().all():
+        turno.pozo = pozo.codigo
+        turno.set_fractura = pozo.set_activo
+        turno.etapa_actual = pozo.etapa_actual
+
+    reassigned_notes: list[str] = []
+
+    if payload.integrantes_ids is not None:
+        if pozo.estado != "ACTIVO" and len(payload.integrantes_ids) > 0:
+            raise HTTPException(
+                status_code=400,
+                detail="No se pueden activar integrantes en un pozo cerrado.",
+            )
+
+        desired_set = set(payload.integrantes_ids)
+
+        # Desactivar asignaciones activas de usuarios que ya no integran este pozo
+        current_res = await db.execute(
+            select(AsignacionPozo).where(
+                AsignacionPozo.pozo_id == pozo.id,
+                AsignacionPozo.activa.is_(True),
+            )
+        )
+        for cur_asig in current_res.scalars().all():
+            if cur_asig.usuario_id not in desired_set:
+                cur_asig.activa = False
+
+        # Activar/reasignar integrantes seleccionados respetando reglas por rol
+        for uid in desired_set:
+            usuario = await db.get(Usuario, uid)
+            if not usuario or usuario.rol == "GERENCIA":
+                continue
+
+            if usuario.rol == "SUPERVISOR":
+                prev_res = await db.execute(
+                    select(AsignacionPozo, Pozo)
+                    .join(Pozo, AsignacionPozo.pozo_id == Pozo.id)
+                    .where(
+                        AsignacionPozo.usuario_id == usuario.id,
+                        AsignacionPozo.pozo_id != pozo.id,
+                        AsignacionPozo.activa.is_(True),
+                    )
+                )
+                for prev_asig, prev_pozo in prev_res.all():
+                    prev_asig.activa = False
+                    reassigned_notes.append(
+                        f"{usuario.nombre} pasó de {prev_pozo.codigo} (historial) a {pozo.codigo}."
+                    )
+
+            existing_res = await db.execute(
+                select(AsignacionPozo).where(
+                    AsignacionPozo.usuario_id == usuario.id,
+                    AsignacionPozo.pozo_id == pozo.id,
+                )
+            )
+            existing = existing_res.scalar_one_or_none()
+            if existing:
+                existing.activa = True
+            else:
+                db.add(AsignacionPozo(usuario_id=usuario.id, pozo_id=pozo.id, activa=True))
+
+    await db.commit()
+    await db.refresh(pozo)
+    crew = await _get_well_crew(db, pozo.id)
+
+    return {
+        "status": "ok",
+        "pozo": {
+            "id": pozo.id,
+            "codigo": pozo.codigo,
+            "nombre": pozo.nombre,
+            "set_activo": pozo.set_activo,
+            "etapa_actual": pozo.etapa_actual,
+            "estado": pozo.estado,
+        },
         "cuadrilla_activa": crew,
         "reasignaciones": reassigned_notes,
     }

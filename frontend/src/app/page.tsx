@@ -9,23 +9,24 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Clock,
+  ClipboardCheck,
   ClipboardList,
+  Clock,
   Cpu,
   Database,
+  Download,
   Gauge,
-  Info,
   LayoutGrid,
   Lock,
   LogOut,
   MessageSquare,
   MoreVertical,
+  Pencil,
   Plus,
-  Printer,
   Send,
-  ShieldAlert,
   ShieldCheck,
   Sparkles,
+  UserCog,
   UserPlus,
   Users,
   Wind,
@@ -43,7 +44,7 @@ const AUTH_STORAGE_KEY = "cheraul_auth_v2";
 
 type UserRole = "SUPERVISOR" | "HSE" | "GERENCIA";
 type AxisCategory = "ENERGIA" | "LOGISTICA" | "HSE";
-type MobileTab = "chat" | "alertas" | "bitacora" | "iot";
+type MobileTab = "chat" | "alertas" | "bitacora" | "iot" | "hse";
 type ChatMode = "reporte" | "consulta";
 
 interface AuthUser {
@@ -160,6 +161,14 @@ interface ChatMessage {
   timestamp: string;
 }
 
+const HSE_LOTO_CHECKLIST = [
+  { id: "viento", label: "Anemómetro calibrado (< 55 km/h para izaje/tolva)" },
+  { id: "loto", label: "Energía Cero y candados LOTO en manifold de alta" },
+  { id: "zona_roja", label: "Zona roja despejada y permisos de trabajo activos" },
+  { id: "ripio", label: "Transitabilidad y huellas verificadas en acceso de ripio" },
+  { id: "epp", label: "EPP completo y prueba radial cabina-pozo conforme" },
+];
+
 const RELEVO_CHIPS = [
   "¿Qué pasó en la última guardia?",
   "¿Quedaron alertas abiertas?",
@@ -252,7 +261,7 @@ function buildWellWelcome(user: AuthUser, pozo: PozoOption | null): ChatMessage 
       id: `welcome-${Date.now()}`,
       sender: "assistant",
       author: "Che, Raúl",
-      text: `Estás consultando el historial del pozo cerrado ${pozo.codigo}. Podés revisar la bitácora, consultar a Che, Raúl o exportar el Parte PDF.`,
+      text: `Estás consultando el historial del pozo cerrado ${pozo.codigo}. Podés revisar la bitácora, consultar a Che, Raúl o descargar el Parte PDF.`,
       timestamp: new Date().toISOString(),
     };
   }
@@ -285,7 +294,7 @@ export default function HomePage() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginLoading, setLoginLoading] = useState(false);
 
-  // Navigation & compact mobile UI states
+  // Navigation & UI states
   const [selectedPozoId, setSelectedPozoId] = useState<number | null>(null);
   const [wellDropdownOpen, setWellDropdownOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -296,14 +305,15 @@ export default function HomePage() {
   const [activeTab, setActiveTab] = useState<MobileTab>("chat");
   const [chatMode, setChatMode] = useState<ChatMode>("reporte");
 
+  // HSE Audit checklist state per well
+  const [hseChecksByWell, setHseChecksByWell] = useState<Record<number, string[]>>({});
+
   // Data state
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [adminOverview, setAdminOverview] = useState<AdminOverviewData | null>(null);
   const [axisFilter, setAxisFilter] = useState<"TODOS" | AxisCategory>("TODOS");
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [reportSealHash, setReportSealHash] = useState<string | null>(null);
-  const [printedAt, setPrintedAt] = useState<string>("");
 
   // Chat state
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -313,15 +323,31 @@ export default function HomePage() {
   const [sendingChat, setSendingChat] = useState(false);
   const [queueVersion, setQueueVersion] = useState(0);
 
-  // Admin Modals (Gerencia)
+  // Modal Mi Perfil (todos los usuarios)
+  const [showProfileModal, setShowProfileModal] = useState(false);
+  const [profileNombre, setProfileNombre] = useState("");
+  const [profileCargo, setProfileCargo] = useState("");
+  const [profilePinActual, setProfilePinActual] = useState("");
+  const [profilePinNuevo, setProfilePinNuevo] = useState("");
+  const [profileError, setProfileError] = useState<string | null>(null);
+
+  // Modals Gerencia: Asignar, Nuevo Pozo y Editar Pozo y Cuadrilla
   const [showAssignModal, setShowAssignModal] = useState(false);
   const [assignPozoId, setAssignPozoId] = useState<number | null>(null);
   const [assignUserIds, setAssignUserIds] = useState<number[]>([]);
+
   const [showNewPozoModal, setShowNewPozoModal] = useState(false);
   const [newPozoCodigo, setNewPozoCodigo] = useState("");
   const [newPozoNombre, setNewPozoNombre] = useState("");
   const [newPozoSet, setNewPozoSet] = useState("SET-05");
   const [newPozoEtapa, setNewPozoEtapa] = useState("1");
+
+  const [editingPozo, setEditingPozo] = useState<AdminPozoSummary | null>(null);
+  const [editPozoCodigo, setEditPozoCodigo] = useState("");
+  const [editPozoNombre, setEditPozoNombre] = useState("");
+  const [editPozoSet, setEditPozoSet] = useState("");
+  const [editPozoEtapa, setEditPozoEtapa] = useState("1");
+  const [editPozoIntegrantes, setEditPozoIntegrantes] = useState<number[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
@@ -467,6 +493,8 @@ export default function HomePage() {
 
   const isClosedWell = activePozo?.estado === "CERRADO";
   const isGerencia = auth?.usuario.rol === "GERENCIA";
+  const isHse = auth?.usuario.rol === "HSE";
+  const isSupervisor = auth?.usuario.rol === "SUPERVISOR";
   const isReadOnlyWell = Boolean(activePozo?.solo_lectura || isGerencia);
 
   const handleSelectWell = async (pozo: PozoOption, switchToDetail = true) => {
@@ -481,7 +509,7 @@ export default function HomePage() {
     if (switchToDetail) {
       setGerenciaView("detalle");
     }
-    if (pozo.solo_lectura && activeTab === "iot") {
+    if (pozo.solo_lectura && (activeTab === "iot" || activeTab === "hse")) {
       setActiveTab("chat");
     }
 
@@ -538,6 +566,7 @@ export default function HomePage() {
       setSelectedPozoId(defaultWell?.id ?? null);
       setGerenciaView(data.usuario.rol === "GERENCIA" ? "panel" : "detalle");
       setChatMode(defaultWell?.solo_lectura ? "consulta" : "reporte");
+      setActiveTab("chat");
       setMessages([buildWellWelcome(data.usuario, defaultWell)]);
       setStatusBanner(null);
 
@@ -566,6 +595,72 @@ export default function HomePage() {
     setWellDropdownOpen(false);
     setMobileMenuOpen(false);
     setPinInput("");
+  };
+
+  const openProfileModal = () => {
+    if (!auth) return;
+    setMobileMenuOpen(false);
+    setProfileNombre(auth.usuario.nombre);
+    setProfileCargo(auth.usuario.cargo);
+    setProfilePinActual("");
+    setProfilePinNuevo("");
+    setProfileError(null);
+    setShowProfileModal(true);
+  };
+
+  const handleSaveProfile = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!auth) return;
+    setProfileError(null);
+
+    const payload: Record<string, string> = {
+      nombre: profileNombre.trim(),
+      cargo: profileCargo.trim(),
+    };
+    if (profilePinNuevo.trim()) {
+      if (!profilePinActual.trim()) {
+        setProfileError("Ingresá tu PIN actual para confirmar el cambio.");
+        return;
+      }
+      payload.pin_actual = profilePinActual.trim();
+      payload.pin_nuevo = profilePinNuevo.trim();
+    }
+
+    setBusyAction("profile");
+    try {
+      const resp = await fetch(`${API_URL}/api/usuarios/me`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(auth.token),
+        },
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({ detail: "No se pudo actualizar el perfil." }));
+        setProfileError(err.detail || "No se pudo actualizar el perfil.");
+        return;
+      }
+      const data: { usuario: AuthUser } = await resp.json();
+      const updated: StoredAuth = {
+        ...auth,
+        usuario: data.usuario,
+      };
+      window.localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(updated));
+      setAuth(updated);
+      setShowProfileModal(false);
+      setStatusBanner("Perfil actualizado correctamente.");
+      if (selectedPozoId) {
+        await fetchDashboard(auth.token, selectedPozoId);
+      }
+      if (isGerencia) {
+        await fetchAdminOverview(auth.token);
+      }
+    } catch {
+      setProfileError("Error de conexión al guardar el perfil.");
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleSeedDemo = async () => {
@@ -623,45 +718,33 @@ export default function HomePage() {
     }
   };
 
-  const handlePrintHandover = async () => {
-    if (!auth || !activePozo) return;
+  // Descarga directa de archivo PDF real desde el backend
+  const handleDownloadPdf = async (targetPozo?: { id: number; codigo: string }) => {
+    if (!auth) return;
+    const well = targetPozo ?? activePozo;
+    if (!well) return;
     setMobileMenuOpen(false);
-    setBusyAction("handover");
+    setBusyAction("pdf");
     setStatusBanner(null);
     try {
-      const [freshDashboard, reportResp] = await Promise.all([
-        fetchDashboard(auth.token, activePozo.id),
-        fetch(`${API_URL}/api/handover-report/${activePozo.id}`, {
-          headers: authHeaders(auth.token),
-        }),
-      ]);
-
-      if (!freshDashboard && !dashboard) {
-        throw new Error("Sin datos del pozo.");
+      const resp = await fetch(`${API_URL}/api/pozos/${well.id}/reporte.pdf`, {
+        headers: authHeaders(auth.token),
+      });
+      if (!resp.ok) {
+        throw new Error("No se pudo generar el informe PDF.");
       }
-
-      if (reportResp.ok) {
-        const data: { markdown: string } = await reportResp.json();
-        const match = data.markdown.match(
-          /Sello de Integridad del Parte \(SHA-256\):\*\*\s*`([^`]+)`/
-        );
-        setReportSealHash(match ? match[1] : null);
-      } else {
-        setReportSealHash(null);
-      }
-
-      setPrintedAt(
-        new Date().toLocaleString("es-AR", {
-          dateStyle: "short",
-          timeStyle: "short",
-        })
-      );
-
-      setTimeout(() => {
-        window.print();
-      }, 150);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `Informe_CheRaul_${well.codigo}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setStatusBanner(`Informe_CheRaul_${well.codigo}.pdf descargado.`);
     } catch {
-      setStatusBanner("No se pudo preparar el Parte Gerencial.");
+      setStatusBanner("Error al descargar el archivo PDF.");
     } finally {
       setBusyAction(null);
     }
@@ -831,7 +914,7 @@ export default function HomePage() {
     unidad: string,
     actionKey: string
   ) => {
-    if (!auth || !activePozo || isReadOnlyWell) return;
+    if (!auth || !activePozo || isReadOnlyWell || !isSupervisor) return;
     setBusyAction(actionKey);
     setStatusBanner(null);
     try {
@@ -865,6 +948,34 @@ export default function HomePage() {
     } finally {
       setBusyAction(null);
     }
+  };
+
+  // ==================== ACCIONES HSE (AUDITORÍA SOP & LOTO) ====================
+
+  const currentHseChecked = activePozo ? hseChecksByWell[activePozo.id] ?? [] : [];
+
+  const toggleHseCheck = (itemId: string) => {
+    if (!activePozo) return;
+    setHseChecksByWell((prev) => {
+      const list = prev[activePozo.id] ?? [];
+      const next = list.includes(itemId)
+        ? list.filter((x) => x !== itemId)
+        : [...list, itemId];
+      return { ...prev, [activePozo.id]: next };
+    });
+  };
+
+  const handleSubmitHseAudit = async () => {
+    if (!activePozo || currentHseChecked.length === 0) return;
+    const checkedLabels = HSE_LOTO_CHECKLIST.filter((i) =>
+      currentHseChecked.includes(i.id)
+    ).map((i) => i.label);
+    const pendingCount = HSE_LOTO_CHECKLIST.length - checkedLabels.length;
+    const summaryText = `Auditoría HSE y bloqueos LOTO en ${activePozo.codigo}: ${checkedLabels.length}/${HSE_LOTO_CHECKLIST.length} ítems verificados (${checkedLabels.join("; ")}).${
+      pendingCount > 0 ? ` Pendientes de cierre: ${pendingCount}.` : " Todos los puntos conformes."
+    }`;
+    setActiveTab("chat");
+    await sendChatPayload(summaryText, null, null, "reporte");
   };
 
   // ==================== ACCIONES GERENCIA ====================
@@ -985,6 +1096,59 @@ export default function HomePage() {
     }
   };
 
+  const openEditPozoModal = (pozo: AdminPozoSummary) => {
+    setEditingPozo(pozo);
+    setEditPozoCodigo(pozo.codigo);
+    setEditPozoNombre(pozo.nombre);
+    setEditPozoSet(pozo.set_activo);
+    setEditPozoEtapa(String(pozo.etapa_actual));
+    setEditPozoIntegrantes(pozo.asignados.map((u) => u.id));
+  };
+
+  const handleEditPozoSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!auth || !editingPozo) return;
+
+    setBusyAction("edit-pozo");
+    setStatusBanner(null);
+    try {
+      const body: Record<string, unknown> = {
+        codigo: editPozoCodigo.trim(),
+        nombre: editPozoNombre.trim(),
+        set_activo: editPozoSet.trim(),
+        etapa_actual: Number(editPozoEtapa) || editingPozo.etapa_actual,
+      };
+      if (editingPozo.estado === "ACTIVO") {
+        body.integrantes_ids = editPozoIntegrantes;
+      }
+
+      const resp = await fetch(`${API_URL}/api/admin/pozos/${editingPozo.id}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(auth.token),
+        },
+        body: JSON.stringify(body),
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({ detail: "No se pudo actualizar el pozo." }));
+        throw new Error(err.detail || "Error al actualizar pozo.");
+      }
+      const data = await resp.json();
+      await refreshAuthAndPozos(auth.token, selectedPozoId);
+      setEditingPozo(null);
+      const notes =
+        data.reasignaciones && data.reasignaciones.length > 0
+          ? ` (${data.reasignaciones.join(" ")})`
+          : "";
+      setStatusBanner(`Pozo ${data.pozo.codigo} actualizado correctamente.${notes}`);
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : "Error al editar pozo.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleOfflineSynced = useCallback(
     (count: number) => {
       if (!auth || !selectedPozoId) return;
@@ -1010,9 +1174,9 @@ export default function HomePage() {
   if (!auth) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-[#0B0D11] p-5">
-        <div className="w-full max-w-md rounded-3xl border border-[#242936] bg-[#14171F] p-7 shadow-2xl shadow-black/60 sm:p-8">
+        <div className="w-full max-w-md rounded-3xl border border-[#232834] bg-[#13161D] p-7 shadow-2xl shadow-black/60 sm:p-8">
           <div className="mb-7 flex flex-col items-center text-center">
-            <BrandLogo size="lg" />
+            <BrandLogo size="lg" surfaceColor="#13161D" />
             <p className="mt-5 text-lg font-bold leading-snug text-[#F5F3EA]">
               Un turno termina. La operación{" "}
               <span className="text-[#A3F700]">continúa.</span>
@@ -1038,7 +1202,7 @@ export default function HomePage() {
                 value={nombreInput}
                 onChange={(e) => setNombreInput(e.target.value)}
                 placeholder="Ingresá tu nombre y apellido"
-                className="h-14 w-full rounded-2xl border border-[#242936] bg-[#0B0D11] px-4 text-base text-[#F5F3EA] placeholder-[#9CA3AF]/60 outline-none transition focus:border-[#A3F700]"
+                className="h-14 w-full rounded-2xl border border-[#232834] bg-[#0B0D11] px-4 text-base text-[#F5F3EA] placeholder-[#9CA3AF]/60 outline-none transition focus:border-[#A3F700]"
                 required
               />
               {operatorSuggestions.length > 0 && (
@@ -1065,7 +1229,7 @@ export default function HomePage() {
                 value={pinInput}
                 onChange={(e) => setPinInput(e.target.value.replace(/\D/g, "").slice(0, 4))}
                 placeholder="••••"
-                className="h-14 w-full rounded-2xl border border-[#242936] bg-[#0B0D11] px-4 font-mono text-xl tracking-[0.45em] text-[#F5F3EA] placeholder-[#9CA3AF]/50 outline-none transition focus:border-[#A3F700]"
+                className="h-14 w-full rounded-2xl border border-[#232834] bg-[#0B0D11] px-4 font-mono text-xl tracking-[0.45em] text-[#F5F3EA] placeholder-[#9CA3AF]/50 outline-none transition focus:border-[#A3F700]"
                 required
               />
             </div>
@@ -1109,7 +1273,7 @@ export default function HomePage() {
           dot: "bg-red-500 animate-ping",
           solid: "bg-red-500",
           text: "text-red-300",
-          border: "border-red-500/40 bg-red-500/10",
+          border: "border-red-500/35 bg-red-500/10",
           pill: "border-red-500/40 bg-red-500/15 text-red-200",
         }
       : riesgoGlobal === "AMARILLO"
@@ -1117,7 +1281,7 @@ export default function HomePage() {
           dot: "bg-amber-400",
           solid: "bg-amber-400",
           text: "text-amber-200",
-          border: "border-amber-400/40 bg-amber-500/10",
+          border: "border-amber-400/35 bg-amber-500/10",
           pill: "border-amber-400/40 bg-amber-500/15 text-amber-200",
         }
       : {
@@ -1136,7 +1300,6 @@ export default function HomePage() {
   );
   const totalAlerts = dashboard?.alertas.length ?? 0;
   const eventos = dashboard?.eventos ?? [];
-  const chronologicalEventos = [...eventos].reverse();
   const cuadrilla = dashboard?.cuadrilla ?? [];
   const ultimoRelevo = dashboard?.ultimo_evento_relevo ?? null;
 
@@ -1148,7 +1311,10 @@ export default function HomePage() {
     ? RELEVO_CHIPS
     : [];
 
-  const showIotPanel = !isGerencia && !isReadOnlyWell;
+  // Permisos columna derecha: SUPERVISOR ve IoT, HSE ve Auditoría SOP & LOTO, GERENCIA/Cerrado vista limpia 2 columnas
+  const showIotPanel = isSupervisor && !isReadOnlyWell;
+  const showHseAuditPanel = isHse && !isReadOnlyWell;
+  const hasRightPanel = showIotPanel || showHseAuditPanel;
   const inDetailView = !isGerencia || gerenciaView === "detalle";
 
   const adminPozosFiltered = (adminOverview?.pozos ?? []).filter((p) =>
@@ -1162,1310 +1328,1532 @@ export default function HomePage() {
   ).length;
 
   return (
-    <>
-      <div className="flex h-[100dvh] flex-col overflow-hidden bg-[#0B0D11] text-base text-[#F5F3EA] print:hidden lg:h-auto lg:min-h-screen lg:overflow-visible">
-        {/* ==================== HEADER FIJO (sticky top-0 z-40) ==================== */}
-        <header className="sticky top-0 z-40 shrink-0 border-b border-[#242936] bg-[#0B0D11]/95 backdrop-blur-md">
-          <div className="mx-auto max-w-[1440px] px-3 py-2.5 md:px-5 md:py-3">
-            <div className="flex items-center justify-between gap-2">
-              {/* Izquierda: Logo + Selector Mis Pozos */}
-              <div className="flex min-w-0 flex-1 items-center gap-2.5 md:gap-4">
-                <div className="shrink-0 md:hidden">
-                  <BrandIsotype className="h-9 w-9" cutoutColor="#0B0D11" />
-                </div>
-                <div className="hidden shrink-0 md:block">
-                  <BrandLogo
-                    size="sm"
-                    subtitle="Pase de turno por pozo · Vaca Muerta Ops"
-                  />
-                </div>
-
-                {/* Selector Mis Pozos */}
-                <div className="relative min-w-0 flex-1 md:flex-initial">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setWellDropdownOpen((o) => !o);
-                      setMobileMenuOpen(false);
-                    }}
-                    className="flex h-11 w-full items-center justify-between gap-2 rounded-xl border border-[#242936] bg-[#14171F] px-3 text-left transition hover:border-[#323949] md:w-auto md:min-w-[240px]"
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span
-                        className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                          activePozo?.estado === "ACTIVO" ? "bg-[#A3F700]" : "bg-red-500"
-                        }`}
-                      />
-                      <span className="truncate text-sm font-bold text-[#F5F3EA] md:text-base">
-                        {activePozo ? activePozo.codigo : "Mis Pozos"}
-                      </span>
-                    </div>
-                    <ChevronDown className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
-                  </button>
-
-                  {/* Backdrop para cerrar al tocar afuera en móvil */}
-                  {wellDropdownOpen && (
-                    <div
-                      className="fixed inset-0 z-40 bg-black/50 md:hidden"
-                      onClick={() => setWellDropdownOpen(false)}
-                    />
-                  )}
-
-                  {/* Dropdown centrado y ancho completo en móvil (fixed inset-x-3 top-16) */}
-                  {wellDropdownOpen && (
-                    <div className="fixed inset-x-3 top-16 z-50 overflow-hidden rounded-2xl border border-[#242936] bg-[#14171F] shadow-2xl shadow-black/80 md:absolute md:inset-x-auto md:left-0 md:top-full md:mt-2 md:w-96">
-                      {activeWellsList.length > 0 && (
-                        <div className="p-2.5">
-                          <p className="px-2 py-1 text-sm font-bold text-[#9CA3AF]">
-                            Pozos Activos
-                          </p>
-                          {activeWellsList.map((p) => (
-                            <button
-                              key={p.id}
-                              type="button"
-                              onClick={() => void handleSelectWell(p, true)}
-                              className={`mt-1 flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left transition ${
-                                activePozo?.id === p.id
-                                  ? "border border-[#A3F700]/40 bg-[#1A1E28]"
-                                  : "hover:bg-[#1A1E28]"
-                              }`}
-                            >
-                              <div className="min-w-0">
-                                <p className="truncate text-sm font-bold text-[#F5F3EA]">
-                                  {p.codigo}
-                                </p>
-                                <p className="truncate text-sm text-[#9CA3AF]">
-                                  {p.set_activo} · Etapa {p.etapa_actual}
-                                </p>
-                              </div>
-                              <span className="shrink-0 rounded-full bg-[#A3F700] px-2.5 py-0.5 text-sm font-extrabold text-[#0B0D11]">
-                                ● ACTIVO
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-
-                      {closedWellsList.length > 0 && (
-                        <div className="border-t border-[#242936] bg-[#0B0D11]/70 p-2.5">
-                          <p className="px-2 py-1 text-sm font-bold text-[#9CA3AF]">
-                            Historial · Cerrados
-                          </p>
-                          {closedWellsList.map((p) => (
-                            <button
-                              key={p.id}
-                              type="button"
-                              onClick={() => void handleSelectWell(p, true)}
-                              className={`mt-1 flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left transition ${
-                                activePozo?.id === p.id
-                                  ? "border border-red-400/50 bg-red-500/15"
-                                  : "hover:bg-[#14171F]"
-                              }`}
-                            >
-                              <div className="min-w-0">
-                                <p className="truncate text-sm font-semibold text-[#F5F3EA]">
-                                  {p.codigo}
-                                </p>
-                                <p className="truncate text-sm text-[#9CA3AF]">
-                                  Etapa {p.etapa_actual}
-                                  {p.fecha_cierre ? ` · ${formatDate(p.fecha_cierre)}` : ""}
-                                </p>
-                              </div>
-                              <span className="shrink-0 rounded-full bg-red-500/20 px-2.5 py-0.5 text-sm font-bold text-red-200">
-                                ● CERRADO
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
+    <div className="flex h-[100dvh] flex-col overflow-hidden bg-[#0B0D11] text-base text-[#F5F3EA] lg:h-auto lg:min-h-screen lg:overflow-visible">
+      {/* ==================== HEADER FIJO (sticky top-0 z-40) ==================== */}
+      <header className="sticky top-0 z-40 shrink-0 border-b border-[#232834] bg-[#0B0D11]/95 backdrop-blur-md">
+        <div className="mx-auto max-w-[1440px] px-3 py-2.5 md:px-5 md:py-3">
+          <div className="flex items-center justify-between gap-2">
+            {/* Izquierda: Logo transparente + Selector Mis Pozos */}
+            <div className="flex min-w-0 flex-1 items-center gap-2.5 md:gap-4">
+              <div className="shrink-0 md:hidden">
+                <BrandIsotype className="h-9 w-9" cutoutColor="#0B0D11" />
+              </div>
+              <div className="hidden shrink-0 md:block">
+                <BrandLogo
+                  size="sm"
+                  surfaceColor="#0B0D11"
+                  subtitle="Pase de turno por pozo · Vaca Muerta Ops"
+                />
               </div>
 
-              {/* Derecha Móvil: Menú compacto (⋮) */}
-              <div className="relative md:hidden">
+              {/* Selector Mis Pozos */}
+              <div className="relative min-w-0 flex-1 md:flex-initial">
                 <button
                   type="button"
                   onClick={() => {
-                    setMobileMenuOpen((o) => !o);
-                    setWellDropdownOpen(false);
+                    setWellDropdownOpen((o) => !o);
+                    setMobileMenuOpen(false);
                   }}
-                  aria-label="Abrir menú de acciones"
-                  className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#242936] bg-[#14171F] text-[#F5F3EA]"
+                  className="flex h-11 w-full items-center justify-between gap-2 rounded-xl border border-[#232834] bg-[#13161D] px-3 text-left transition hover:border-[#323949] md:w-auto md:min-w-[240px]"
                 >
-                  <MoreVertical className="h-5 w-5" />
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                        activePozo?.estado === "ACTIVO" ? "bg-[#A3F700]" : "bg-red-500"
+                      }`}
+                    />
+                    <span className="truncate text-sm font-bold text-[#F5F3EA] md:text-base">
+                      {activePozo ? activePozo.codigo : "Mis Pozos"}
+                    </span>
+                  </div>
+                  <ChevronDown className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
                 </button>
 
-                {mobileMenuOpen && (
-                  <>
-                    <div
-                      className="fixed inset-0 z-40 bg-black/40"
-                      onClick={() => setMobileMenuOpen(false)}
-                    />
-                    <div className="fixed right-3 top-16 z-50 w-64 overflow-hidden rounded-2xl border border-[#242936] bg-[#14171F] p-2 shadow-2xl shadow-black/80">
-                      <div className="border-b border-[#242936] px-3 py-2.5">
-                        <p className="truncate text-base font-bold text-[#F5F3EA]">
-                          {auth.usuario.nombre}
-                        </p>
-                        <p className="truncate text-sm text-[#9CA3AF]">
-                          {auth.usuario.cargo}
-                        </p>
-                      </div>
-
-                      <div className="mt-1.5 space-y-1">
-                        {isGerencia && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setGerenciaView((v) => (v === "panel" ? "detalle" : "panel"));
-                              setMobileMenuOpen(false);
-                            }}
-                            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
-                          >
-                            <LayoutGrid className="h-5 w-5 text-[#9CA3AF]" />
-                            {gerenciaView === "panel" ? "Ver Detalle Pozo" : "Panel Gerencia"}
-                          </button>
-                        )}
-
-                        {activePozo && (
-                          <button
-                            type="button"
-                            onClick={() => void handlePrintHandover()}
-                            disabled={busyAction !== null}
-                            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
-                          >
-                            <Printer className="h-5 w-5 text-[#9CA3AF]" />
-                            Parte PDF
-                          </button>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() => void handleSeedDemo()}
-                          disabled={busyAction !== null}
-                          className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
-                        >
-                          <Database className="h-5 w-5 text-[#9CA3AF]" />
-                          Reiniciar Demo
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={handleLogout}
-                          className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-red-300 hover:bg-red-500/15"
-                        >
-                          <LogOut className="h-5 w-5" />
-                          Cerrar Sesión
-                        </button>
-                      </div>
-                    </div>
-                  </>
+                {wellDropdownOpen && (
+                  <div
+                    className="fixed inset-0 z-40 bg-black/50 md:hidden"
+                    onClick={() => setWellDropdownOpen(false)}
+                  />
                 )}
-              </div>
 
-              {/* Derecha Desktop: Acciones limpias */}
-              <div className="hidden items-center gap-2.5 md:flex">
-                {isGerencia && (
-                  <div className="inline-flex rounded-xl border border-[#242936] bg-[#14171F] p-1">
-                    <button
-                      type="button"
-                      onClick={() => setGerenciaView("panel")}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-bold transition ${
-                        gerenciaView === "panel"
-                          ? "bg-[#A3F700] text-[#0B0D11]"
-                          : "text-[#9CA3AF] hover:text-[#F5F3EA]"
-                      }`}
-                    >
-                      <LayoutGrid className="h-4 w-4" />
-                      Panel Gerencia
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setGerenciaView("detalle")}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-bold transition ${
-                        gerenciaView === "detalle"
-                          ? "bg-[#A3F700] text-[#0B0D11]"
-                          : "text-[#9CA3AF] hover:text-[#F5F3EA]"
-                      }`}
-                    >
-                      <Building2 className="h-4 w-4" />
-                      Ver Pozo
-                    </button>
+                {wellDropdownOpen && (
+                  <div className="fixed inset-x-3 top-16 z-50 overflow-hidden rounded-2xl border border-[#232834] bg-[#13161D] shadow-2xl shadow-black/80 md:absolute md:inset-x-auto md:left-0 md:top-full md:mt-2 md:w-96">
+                    {activeWellsList.length > 0 && (
+                      <div className="p-2.5">
+                        <p className="px-2 py-1 text-sm font-bold text-[#9CA3AF]">
+                          Pozos Activos
+                        </p>
+                        {activeWellsList.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => void handleSelectWell(p, true)}
+                            className={`mt-1 flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left transition ${
+                              activePozo?.id === p.id
+                                ? "border border-[#A3F700]/40 bg-[#1A1E28]"
+                                : "hover:bg-[#1A1E28]"
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-bold text-[#F5F3EA]">
+                                {p.codigo}
+                              </p>
+                              <p className="truncate text-sm text-[#9CA3AF]">
+                                {p.set_activo} · Etapa {p.etapa_actual}
+                              </p>
+                            </div>
+                            <span className="shrink-0 rounded-full bg-[#A3F700] px-2.5 py-0.5 text-sm font-extrabold text-[#0B0D11]">
+                              ● ACTIVO
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {closedWellsList.length > 0 && (
+                      <div className="border-t border-[#232834] bg-[#0B0D11]/70 p-2.5">
+                        <p className="px-2 py-1 text-sm font-bold text-[#9CA3AF]">
+                          Historial · Cerrados
+                        </p>
+                        {closedWellsList.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => void handleSelectWell(p, true)}
+                            className={`mt-1 flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left transition ${
+                              activePozo?.id === p.id
+                                ? "border border-red-400/50 bg-red-500/15"
+                                : "hover:bg-[#13161D]"
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-semibold text-[#F5F3EA]">
+                                {p.codigo}
+                              </p>
+                              <p className="truncate text-sm text-[#9CA3AF]">
+                                Etapa {p.etapa_actual}
+                                {p.fecha_cierre ? ` · ${formatDate(p.fecha_cierre)}` : ""}
+                              </p>
+                            </div>
+                            <span className="shrink-0 rounded-full bg-red-500/20 px-2.5 py-0.5 text-sm font-bold text-red-200">
+                              ● CERRADO
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
-
-                <button
-                  type="button"
-                  onClick={() => void handleSeedDemo()}
-                  disabled={busyAction !== null}
-                  className="inline-flex h-11 items-center gap-1.5 rounded-xl border border-[#242936] bg-[#14171F] px-3.5 text-sm font-semibold text-[#F5F3EA] transition hover:border-[#323949] disabled:opacity-50"
-                >
-                  <Database className="h-4 w-4 text-[#9CA3AF]" />
-                  {busyAction === "seed" ? "Reiniciando..." : "Reiniciar Demo"}
-                </button>
-
-                {activePozo && (
-                  <button
-                    type="button"
-                    onClick={() => void handlePrintHandover()}
-                    disabled={busyAction !== null}
-                    className="inline-flex h-11 items-center gap-1.5 rounded-xl border border-[#242936] bg-[#14171F] px-3.5 text-sm font-semibold text-[#F5F3EA] transition hover:border-[#323949] disabled:opacity-50"
-                  >
-                    <Printer className="h-4 w-4 text-[#9CA3AF]" />
-                    {busyAction === "handover" ? "Preparando..." : "Parte PDF"}
-                  </button>
-                )}
-
-                <div className="inline-flex h-11 items-center gap-2.5 rounded-xl border border-[#242936] bg-[#14171F] px-3">
-                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#222733] text-sm font-bold text-[#F5F3EA]">
-                    {getInitials(auth.usuario.nombre)}
-                  </span>
-                  <span className="max-w-[150px] truncate text-sm font-bold text-[#F5F3EA]">
-                    {auth.usuario.nombre}
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleLogout}
-                  className="inline-flex h-11 items-center gap-1.5 rounded-xl border border-red-500/35 bg-red-500/10 px-3.5 text-sm font-semibold text-red-200 transition hover:bg-red-500/20"
-                >
-                  <LogOut className="h-4 w-4" />
-                  Cerrar Sesión
-                </button>
               </div>
             </div>
 
-            {/* KPIs: NPT visible SOLO para GERENCIA; Supervisor/HSE ven únicamente Estado Operativo */}
-            {inDetailView && activePozo && (
-              <>
-                {/* Móvil (< 768px): barra compacta desplegable */}
-                <div className="mt-2 md:hidden">
+            {/* Derecha Móvil: Menú compacto (⋮) */}
+            <div className="relative md:hidden">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen((o) => !o);
+                  setWellDropdownOpen(false);
+                }}
+                aria-label="Abrir menú de acciones"
+                className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#232834] bg-[#13161D] text-[#F5F3EA]"
+              >
+                <MoreVertical className="h-5 w-5" />
+              </button>
+
+              {mobileMenuOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-40 bg-black/45"
+                    onClick={() => setMobileMenuOpen(false)}
+                  />
+                  <div className="fixed right-3 top-16 z-50 w-64 overflow-hidden rounded-2xl border border-[#232834] bg-[#13161D] p-2 shadow-2xl shadow-black/80">
+                    <div className="border-b border-[#232834] px-3 py-2.5">
+                      <p className="truncate text-base font-bold text-[#F5F3EA]">
+                        {auth.usuario.nombre}
+                      </p>
+                      <p className="truncate text-sm text-[#9CA3AF]">
+                        {auth.usuario.cargo}
+                      </p>
+                    </div>
+
+                    <div className="mt-1.5 space-y-1">
+                      <button
+                        type="button"
+                        onClick={openProfileModal}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
+                      >
+                        <UserCog className="h-5 w-5 text-[#9CA3AF]" />
+                        Mi Perfil
+                      </button>
+
+                      {isGerencia && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setGerenciaView((v) => (v === "panel" ? "detalle" : "panel"));
+                            setMobileMenuOpen(false);
+                          }}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
+                        >
+                          <LayoutGrid className="h-5 w-5 text-[#9CA3AF]" />
+                          {gerenciaView === "panel" ? "Ver Detalle Pozo" : "Panel Gerencia"}
+                        </button>
+                      )}
+
+                      {activePozo && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadPdf()}
+                          disabled={busyAction !== null}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
+                        >
+                          <Download className="h-5 w-5 text-[#9CA3AF]" />
+                          {busyAction === "pdf" ? "Generando PDF..." : "Parte PDF"}
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => void handleSeedDemo()}
+                        disabled={busyAction !== null}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
+                      >
+                        <Database className="h-5 w-5 text-[#9CA3AF]" />
+                        Reiniciar Demo
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleLogout}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-red-300 hover:bg-red-500/15"
+                      >
+                        <LogOut className="h-5 w-5" />
+                        Cerrar Sesión
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Derecha Desktop: Acciones limpias */}
+            <div className="hidden items-center gap-2.5 md:flex">
+              {isGerencia && (
+                <div className="inline-flex rounded-xl border border-[#232834] bg-[#13161D] p-1">
                   <button
                     type="button"
-                    onClick={() => setMobileKpiExpanded((v) => !v)}
-                    className="flex w-full items-center justify-between gap-2 rounded-xl border border-[#242936] bg-[#14171F] px-3 py-2 text-left"
+                    onClick={() => setGerenciaView("panel")}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-bold transition ${
+                      gerenciaView === "panel"
+                        ? "bg-[#A3F700] text-[#0B0D11]"
+                        : "text-[#9CA3AF] hover:text-[#F5F3EA]"
+                    }`}
                   >
-                    {canViewNpt ? (
-                      <div className="flex min-w-0 items-center gap-2 text-sm font-bold">
-                        <span className="text-[#F5F3EA]">{nptMinutos} min</span>
-                        <span className="text-[#9CA3AF]">·</span>
-                        <span className="font-mono text-[#F5F3EA]">
-                          USD {nptUsd.toLocaleString("es-AR")}
-                        </span>
-                      </div>
-                    ) : (
-                      <span className="text-sm font-semibold text-[#9CA3AF]">
-                        Estado Operativo
-                      </span>
-                    )}
-
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <span
-                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-sm font-bold ${riskBadge.pill}`}
-                      >
-                        <span className={`h-2 w-2 rounded-full ${riskBadge.solid}`} />
-                        {compactRiskLabel}
-                      </span>
-                      {mobileKpiExpanded ? (
-                        <ChevronUp className="h-4 w-4 text-[#9CA3AF]" />
-                      ) : (
-                        <ChevronDown className="h-4 w-4 text-[#9CA3AF]" />
-                      )}
-                    </div>
+                    <LayoutGrid className="h-4 w-4" />
+                    Panel Gerencia
                   </button>
-
-                  {mobileKpiExpanded && (
-                    <div className="mt-2 space-y-2 rounded-xl border border-[#242936] bg-[#14171F] p-3">
-                      {canViewNpt && (
-                        <div className="border-b border-[#242936] pb-2">
-                          <p className="text-sm font-bold text-[#F5F3EA]">
-                            NPT: {nptMinutos} min · USD {nptUsd.toLocaleString("es-AR")}
-                          </p>
-                          <p className="text-sm text-[#9CA3AF]">
-                            Tiempo No Productivo (equipo detenido) · Impacto estimado en USD
-                          </p>
-                        </div>
-                      )}
-                      <div>
-                        <p className="text-sm font-bold text-[#9CA3AF]">
-                          Estado Operativo y Riesgo
-                        </p>
-                        <p className={`text-sm font-extrabold ${riskBadge.text}`}>
-                          {riesgoMotivo}
-                        </p>
-                        <p className="mt-0.5 text-sm text-[#9CA3AF]">
-                          {activePozo.codigo} · {activePozo.set_activo} · Etapa{" "}
-                          {activePozo.etapa_actual}
-                        </p>
-                      </div>
-                    </div>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setGerenciaView("detalle")}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-bold transition ${
+                      gerenciaView === "detalle"
+                        ? "bg-[#A3F700] text-[#0B0D11]"
+                        : "text-[#9CA3AF] hover:text-[#F5F3EA]"
+                    }`}
+                  >
+                    <Building2 className="h-4 w-4" />
+                    Ver Pozo
+                  </button>
                 </div>
+              )}
 
-                {/* Desktop (>= 768px) */}
-                <div
-                  className={`mt-3 hidden gap-3 md:grid ${
-                    canViewNpt ? "md:grid-cols-2" : "md:grid-cols-1"
-                  }`}
+              <button
+                type="button"
+                onClick={() => void handleSeedDemo()}
+                disabled={busyAction !== null}
+                className="inline-flex h-11 items-center gap-1.5 rounded-xl border border-[#232834] bg-[#13161D] px-3.5 text-sm font-semibold text-[#F5F3EA] transition hover:border-[#323949] disabled:opacity-50"
+              >
+                <Database className="h-4 w-4 text-[#9CA3AF]" />
+                {busyAction === "seed" ? "Reiniciando..." : "Reiniciar Demo"}
+              </button>
+
+              {activePozo && (
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadPdf()}
+                  disabled={busyAction !== null}
+                  className="inline-flex h-11 items-center gap-1.5 rounded-xl border border-[#232834] bg-[#13161D] px-3.5 text-sm font-semibold text-[#F5F3EA] transition hover:border-[#323949] disabled:opacity-50"
                 >
-                  {canViewNpt && (
-                    <div
-                      title="Tiempo No Productivo (equipo detenido) · Impacto estimado en USD"
-                      className="flex items-center justify-between gap-3 rounded-2xl border border-[#242936] bg-[#14171F] px-4 py-3"
+                  <Download className="h-4 w-4 text-[#9CA3AF]" />
+                  {busyAction === "pdf" ? "Descargando..." : "Parte PDF"}
+                </button>
+              )}
+
+              {/* Botón Mi Perfil en desktop */}
+              <button
+                type="button"
+                onClick={openProfileModal}
+                title="Editar Mi Perfil"
+                className="inline-flex h-11 items-center gap-2 rounded-xl border border-[#232834] bg-[#13161D] px-3 transition hover:border-[#323949]"
+              >
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#222733] text-sm font-bold text-[#F5F3EA]">
+                  {getInitials(auth.usuario.nombre)}
+                </span>
+                <span className="max-w-[140px] truncate text-sm font-bold text-[#F5F3EA]">
+                  {auth.usuario.nombre}
+                </span>
+                <UserCog className="h-4 w-4 text-[#9CA3AF]" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex h-11 items-center gap-1.5 rounded-xl border border-red-500/35 bg-red-500/10 px-3.5 text-sm font-semibold text-red-200 transition hover:bg-red-500/20"
+              >
+                <LogOut className="h-4 w-4" />
+                Cerrar Sesión
+              </button>
+            </div>
+          </div>
+
+          {/* Barra de Estado Operativo (Compacta 1 fila en móvil Y barra ejecutiva ~56px en desktop) */}
+          {inDetailView && activePozo && (
+            <>
+              {/* Móvil (< 768px) */}
+              <div className="mt-2 md:hidden">
+                <button
+                  type="button"
+                  onClick={() => setMobileKpiExpanded((v) => !v)}
+                  className="flex w-full items-center justify-between gap-2 rounded-xl border border-[#232834] bg-[#13161D] px-3 py-2 text-left"
+                >
+                  {canViewNpt ? (
+                    <div className="flex min-w-0 items-center gap-2 text-sm font-bold">
+                      <span className="text-[#F5F3EA]">{nptMinutos} min</span>
+                      <span className="text-[#9CA3AF]">·</span>
+                      <span className="font-mono text-[#F5F3EA]">
+                        USD {nptUsd.toLocaleString("es-AR")}
+                      </span>
+                    </div>
+                  ) : (
+                    <span className="text-sm font-semibold text-[#9CA3AF]">
+                      Estado Operativo
+                    </span>
+                  )}
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-sm font-bold ${riskBadge.pill}`}
                     >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <p className="text-sm font-bold uppercase tracking-wide text-[#9CA3AF]">
-                            NPT Detectado / En Riesgo
-                          </p>
-                          <Info className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-baseline gap-3">
-                          <span className="text-2xl font-extrabold text-[#F5F3EA]">
-                            {nptMinutos} min
-                          </span>
-                          <span className="rounded-lg border border-[#323949] bg-[#222733] px-2.5 py-0.5 font-mono text-base font-bold text-[#F5F3EA]">
-                            USD {nptUsd.toLocaleString("es-AR")}
-                          </span>
-                        </div>
-                        <p className="mt-1 text-sm text-[#9CA3AF]">
+                      <span className={`h-2 w-2 rounded-full ${riskBadge.solid}`} />
+                      {compactRiskLabel}
+                    </span>
+                    {mobileKpiExpanded ? (
+                      <ChevronUp className="h-4 w-4 text-[#9CA3AF]" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4 text-[#9CA3AF]" />
+                    )}
+                  </div>
+                </button>
+
+                {mobileKpiExpanded && (
+                  <div className="mt-2 space-y-2 rounded-xl border border-[#232834] bg-[#13161D] p-3">
+                    {canViewNpt && (
+                      <div className="border-b border-[#232834] pb-2">
+                        <p className="text-sm font-bold text-[#F5F3EA]">
+                          NPT: {nptMinutos} min · USD {nptUsd.toLocaleString("es-AR")}
+                        </p>
+                        <p className="text-sm text-[#9CA3AF]">
                           Tiempo No Productivo (equipo detenido) · Impacto estimado en USD
                         </p>
                       </div>
-                      <Clock className="h-6 w-6 shrink-0 text-[#9CA3AF]" />
-                    </div>
-                  )}
-
-                  <div
-                    className={`flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 ${riskBadge.border}`}
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm font-bold uppercase tracking-wide text-[#9CA3AF]">
+                    )}
+                    <div>
+                      <p className="text-sm font-bold text-[#9CA3AF]">
                         Estado Operativo y Riesgo
                       </p>
-                      <div className="mt-1.5 flex items-center gap-2.5">
-                        <span className="relative flex h-3 w-3 shrink-0">
-                          <span
-                            className={`absolute inline-flex h-full w-full rounded-full opacity-75 ${riskBadge.dot}`}
-                          />
-                          <span
-                            className={`relative inline-flex h-3 w-3 rounded-full ${riskBadge.solid}`}
-                          />
-                        </span>
-                        <span className={`truncate text-base font-extrabold ${riskBadge.text}`}>
-                          {riesgoMotivo}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-sm text-[#9CA3AF]">
+                      <p className={`text-sm font-extrabold ${riskBadge.text}`}>
+                        {riesgoMotivo}
+                      </p>
+                      <p className="mt-0.5 text-sm text-[#9CA3AF]">
                         {activePozo.codigo} · {activePozo.set_activo} · Etapa{" "}
                         {activePozo.etapa_actual}
                       </p>
                     </div>
-                    {riesgoGlobal === "VERDE" ? (
-                      <ShieldCheck className="h-6 w-6 shrink-0 text-[#A3F700]" />
-                    ) : (
-                      <ShieldAlert className={`h-6 w-6 shrink-0 ${riskBadge.text}`} />
-                    )}
                   </div>
-                </div>
-              </>
-            )}
-          </div>
-        </header>
-
-        {/* Banner Pozo Cerrado — Solo Lectura */}
-        {inDetailView && isClosedWell && activePozo && (
-          <div className="shrink-0 border-b border-red-500/35 bg-red-500/15 px-3 py-2 text-red-100 md:px-5">
-            <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 text-sm">
-              <div className="flex items-center gap-2 font-bold">
-                <Lock className="h-4 w-4 shrink-0 text-amber-300" />
-                <span>
-                  Pozo Cerrado — Modo Consulta Histórica (Solo Lectura)
-                  {activePozo.fecha_cierre
-                    ? ` · ${formatDate(activePozo.fecha_cierre)}`
-                    : ""}
-                </span>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Banner Cola Offline */}
-        <OfflineQueueBanner
-          apiUrl={API_URL}
-          authToken={auth.token}
-          queueVersion={queueVersion}
-          onSynced={handleOfflineSynced}
-        />
-
-        {/* Notificación inline */}
-        {statusBanner && (
-          <div className="shrink-0 border-b border-[#242936] bg-[#14171F] px-3 py-2 text-sm text-[#F5F3EA] md:px-5">
-            <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-2">
-              <span className="flex items-center gap-2">
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-[#A3F700]" />
-                {statusBanner}
-              </span>
-              <button
-                type="button"
-                onClick={() => setStatusBanner(null)}
-                className="p-1 text-[#9CA3AF] hover:text-[#F5F3EA]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* ==================== PANEL GERENCIAL (GERENCIA) ==================== */}
-        {isGerencia && gerenciaView === "panel" ? (
-          <main className="mx-auto w-full max-w-[1440px] flex-1 overflow-y-auto p-4 pb-8 md:p-6">
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h1 className="text-2xl font-extrabold text-[#F5F3EA]">
-                  Panel de Operaciones · Vaca Muerta
-                </h1>
-                <p className="mt-1 text-base text-[#9CA3AF]">
-                  Comparativa de NPT, riesgo operativo, cierre de pozos y cuadrillas
-                </p>
+                )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => openAssignModal()}
-                  className="inline-flex h-12 items-center gap-2 rounded-xl border border-[#242936] bg-[#14171F] px-4 text-base font-bold text-[#F5F3EA] transition hover:border-[#323949]"
-                >
-                  <UserPlus className="h-5 w-5 text-[#9CA3AF]" />
-                  Asignar Cuadrilla y HSE
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowNewPozoModal(true)}
-                  className="inline-flex h-12 items-center gap-2 rounded-xl bg-[#A3F700] px-4 text-base font-extrabold text-[#0B0D11] transition hover:bg-[#b5ff2e]"
-                >
-                  <Plus className="h-5 w-5" />
-                  Nuevo Pozo Activo
-                </button>
-              </div>
-            </div>
-
-            {/* Pestañas Pozos Activos vs Cerrados */}
-            <div className="mb-5 inline-flex rounded-xl border border-[#242936] bg-[#14171F] p-1">
-              <button
-                type="button"
-                onClick={() => setGerenciaTab("ACTIVOS")}
-                className={`rounded-lg px-4 py-2 text-sm font-bold transition ${
-                  gerenciaTab === "ACTIVOS"
-                    ? "bg-[#A3F700] text-[#0B0D11]"
-                    : "text-[#9CA3AF] hover:text-[#F5F3EA]"
-                }`}
-              >
-                Pozos Activos ({adminActivosCount})
-              </button>
-              <button
-                type="button"
-                onClick={() => setGerenciaTab("CERRADOS")}
-                className={`rounded-lg px-4 py-2 text-sm font-bold transition ${
-                  gerenciaTab === "CERRADOS"
-                    ? "bg-red-500/20 text-red-200 ring-1 ring-red-400/45"
-                    : "text-[#9CA3AF] hover:text-[#F5F3EA]"
-                }`}
-              >
-                Pozos Cerrados ({adminCerradosCount})
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-              {adminPozosFiltered.map((p) => {
-                const pRiskColor =
-                  p.riesgo_global === "ROJO"
-                    ? "border-red-500/40 bg-red-500/10 text-red-200"
-                    : p.riesgo_global === "AMARILLO"
-                    ? "border-amber-400/40 bg-amber-500/10 text-amber-200"
-                    : "border-[#A3F700]/35 bg-[#A3F700]/10 text-[#A3F700]";
-
-                return (
-                  <article
-                    key={p.id}
-                    className="flex flex-col justify-between rounded-2xl border border-[#242936] bg-[#14171F] p-5"
+              {/* Desktop (>= 768px): Barra ejecutiva horizontal compacta de 1 sola línea (~56px) */}
+              <div className="mt-2.5 hidden h-14 items-center justify-between gap-4 rounded-xl border border-[#232834] bg-[#13161D] px-4 md:flex">
+                <div className="flex min-w-0 items-center gap-3">
+                  <span className="shrink-0 text-sm font-bold uppercase tracking-wider text-[#9CA3AF]">
+                    ESTADO OPERATIVO:
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-2 truncate rounded-full border px-3 py-1 text-sm font-extrabold ${riskBadge.pill}`}
                   >
-                    <div>
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <h2 className="text-lg font-extrabold text-[#F5F3EA]">
-                            {p.codigo}
-                          </h2>
-                          <p className="text-sm text-[#9CA3AF]">{p.nombre}</p>
-                        </div>
-                        <span
-                          className={`shrink-0 rounded-full px-3 py-1 text-sm font-extrabold ${
-                            p.estado === "ACTIVO"
-                              ? "bg-[#A3F700] text-[#0B0D11]"
-                              : "bg-red-500/20 text-red-200"
-                          }`}
-                        >
-                          {p.estado === "ACTIVO" ? "● ACTIVO" : "● CERRADO"}
-                        </span>
+                    <span className="relative flex h-2.5 w-2.5 shrink-0">
+                      <span
+                        className={`absolute inline-flex h-full w-full rounded-full opacity-75 ${riskBadge.dot}`}
+                      />
+                      <span
+                        className={`relative inline-flex h-2.5 w-2.5 rounded-full ${riskBadge.solid}`}
+                      />
+                    </span>
+                    <span className="truncate">{riesgoMotivo}</span>
+                  </span>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-3">
+                  {canViewNpt && (
+                    <span
+                      title="Tiempo No Productivo (equipo detenido) · Impacto estimado en USD"
+                      className="inline-flex items-center gap-2 rounded-lg border border-[#232834] bg-[#0B0D11] px-3 py-1 text-sm font-bold text-[#F5F3EA]"
+                    >
+                      <Clock className="h-4 w-4 text-[#9CA3AF]" />
+                      <span>NPT {nptMinutos} min</span>
+                      <span className="text-[#9CA3AF]">·</span>
+                      <span className="font-mono">USD {nptUsd.toLocaleString("es-AR")}</span>
+                    </span>
+                  )}
+
+                  <span className="text-sm font-semibold text-[#9CA3AF]">
+                    {activePozo.codigo} · {activePozo.set_activo} · Etapa{" "}
+                    {activePozo.etapa_actual}
+                  </span>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </header>
+
+      {/* Banner Pozo Cerrado — Solo Lectura */}
+      {inDetailView && isClosedWell && activePozo && (
+        <div className="shrink-0 border-b border-red-500/35 bg-red-500/15 px-3 py-2 text-red-100 md:px-5">
+          <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 text-sm">
+            <div className="flex items-center gap-2 font-bold">
+              <Lock className="h-4 w-4 shrink-0 text-amber-300" />
+              <span>
+                Pozo Cerrado — Modo Consulta Histórica (Solo Lectura)
+                {activePozo.fecha_cierre ? ` · ${formatDate(activePozo.fecha_cierre)}` : ""}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Banner Cola Offline */}
+      <OfflineQueueBanner
+        apiUrl={API_URL}
+        authToken={auth.token}
+        queueVersion={queueVersion}
+        onSynced={handleOfflineSynced}
+      />
+
+      {/* Notificación inline */}
+      {statusBanner && (
+        <div className="shrink-0 border-b border-[#232834] bg-[#13161D] px-3 py-2 text-sm text-[#F5F3EA] md:px-5">
+          <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-2">
+            <span className="flex items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#A3F700]" />
+              {statusBanner}
+            </span>
+            <button
+              type="button"
+              onClick={() => setStatusBanner(null)}
+              className="p-1 text-[#9CA3AF] hover:text-[#F5F3EA]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== PANEL GERENCIAL (GERENCIA) ==================== */}
+      {isGerencia && gerenciaView === "panel" ? (
+        <main className="mx-auto w-full max-w-[1440px] flex-1 overflow-y-auto p-4 pb-8 md:p-6">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h1 className="text-2xl font-extrabold text-[#F5F3EA]">
+                Panel de Operaciones · Vaca Muerta
+              </h1>
+              <p className="mt-1 text-base text-[#9CA3AF]">
+                Comparativa de NPT, riesgo operativo, edición de pozos y cuadrillas
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => openAssignModal()}
+                className="inline-flex h-12 items-center gap-2 rounded-xl border border-[#232834] bg-[#13161D] px-4 text-base font-bold text-[#F5F3EA] transition hover:border-[#323949]"
+              >
+                <UserPlus className="h-5 w-5 text-[#9CA3AF]" />
+                Asignar Cuadrilla y HSE
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowNewPozoModal(true)}
+                className="inline-flex h-12 items-center gap-2 rounded-xl bg-[#A3F700] px-4 text-base font-extrabold text-[#0B0D11] transition hover:bg-[#b5ff2e]"
+              >
+                <Plus className="h-5 w-5" />
+                Nuevo Pozo Activo
+              </button>
+            </div>
+          </div>
+
+          {/* Pestañas Pozos Activos vs Cerrados */}
+          <div className="mb-5 inline-flex rounded-xl border border-[#232834] bg-[#13161D] p-1">
+            <button
+              type="button"
+              onClick={() => setGerenciaTab("ACTIVOS")}
+              className={`rounded-lg px-4 py-2 text-sm font-bold transition ${
+                gerenciaTab === "ACTIVOS"
+                  ? "bg-[#A3F700] text-[#0B0D11]"
+                  : "text-[#9CA3AF] hover:text-[#F5F3EA]"
+              }`}
+            >
+              Pozos Activos ({adminActivosCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setGerenciaTab("CERRADOS")}
+              className={`rounded-lg px-4 py-2 text-sm font-bold transition ${
+                gerenciaTab === "CERRADOS"
+                  ? "bg-red-500/20 text-red-200 ring-1 ring-red-400/45"
+                  : "text-[#9CA3AF] hover:text-[#F5F3EA]"
+              }`}
+            >
+              Pozos Cerrados ({adminCerradosCount})
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {adminPozosFiltered.map((p) => {
+              const pRiskColor =
+                p.riesgo_global === "ROJO"
+                  ? "border-red-500/40 bg-red-500/10 text-red-200"
+                  : p.riesgo_global === "AMARILLO"
+                  ? "border-amber-400/40 bg-amber-500/10 text-amber-200"
+                  : "border-[#A3F700]/35 bg-[#A3F700]/10 text-[#A3F700]";
+
+              return (
+                <article
+                  key={p.id}
+                  className="flex flex-col justify-between rounded-2xl border border-[#232834] bg-[#13161D] p-5"
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h2 className="text-lg font-extrabold text-[#F5F3EA]">
+                          {p.codigo}
+                        </h2>
+                        <p className="text-sm text-[#9CA3AF]">{p.nombre}</p>
                       </div>
+                      <span
+                        className={`shrink-0 rounded-full px-3 py-1 text-sm font-extrabold ${
+                          p.estado === "ACTIVO"
+                            ? "bg-[#A3F700] text-[#0B0D11]"
+                            : "bg-red-500/20 text-red-200"
+                        }`}
+                      >
+                        {p.estado === "ACTIVO" ? "● ACTIVO" : "● CERRADO"}
+                      </span>
+                    </div>
 
-                      <p className="mt-2 font-mono text-sm text-[#9CA3AF]">
-                        {p.set_activo} · Etapa {p.etapa_actual}
-                        {p.fecha_cierre ? ` · Cerrado ${formatDate(p.fecha_cierre)}` : ""}
-                      </p>
+                    <p className="mt-2 font-mono text-sm text-[#9CA3AF]">
+                      {p.set_activo} · Etapa {p.etapa_actual}
+                      {p.fecha_cierre ? ` · Cerrado ${formatDate(p.fecha_cierre)}` : ""}
+                    </p>
 
-                      <div className="mt-4 grid grid-cols-2 gap-3">
-                        <div className="rounded-xl border border-[#242936] bg-[#0B0D11] p-3">
-                          <p className="text-sm font-semibold text-[#9CA3AF]">NPT</p>
-                          <p className="mt-0.5 text-xl font-extrabold text-[#F5F3EA]">
-                            {p.npt_minutos} min
-                          </p>
-                          <p className="font-mono text-sm font-bold text-[#F5F3EA]">
-                            USD {p.npt_usd.toLocaleString("es-AR")}
-                          </p>
-                        </div>
-
-                        <div className={`rounded-xl border p-3 ${pRiskColor}`}>
-                          <p className="text-sm font-semibold opacity-85">Estado</p>
-                          <p className="mt-0.5 text-sm font-extrabold leading-snug">
-                            {p.riesgo_motivo}
-                          </p>
-                          <p className="mt-1 text-sm opacity-85">
-                            {p.total_eventos} eventos · {p.total_alertas} alertas
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="mt-4">
-                        <p className="mb-2 text-sm font-bold text-[#9CA3AF]">
-                          Cuadrilla y HSE ({p.asignados.length})
+                    <div className="mt-4 grid grid-cols-2 gap-3">
+                      <div className="rounded-xl border border-[#232834] bg-[#0B0D11] p-3">
+                        <p className="text-sm font-semibold text-[#9CA3AF]">NPT</p>
+                        <p className="mt-0.5 text-xl font-extrabold text-[#F5F3EA]">
+                          {p.npt_minutos} min
                         </p>
-                        {p.asignados.length === 0 ? (
-                          <p className="text-sm italic text-[#9CA3AF]/70">
-                            Sin personal activo asignado.
-                          </p>
-                        ) : (
-                          <div className="flex flex-wrap gap-1.5">
-                            {p.asignados.map((u) => (
-                              <span
-                                key={u.id}
-                                className="inline-flex items-center gap-1.5 rounded-lg border border-[#242936] bg-[#0B0D11] px-2.5 py-1 text-sm font-semibold text-[#F5F3EA]"
-                              >
-                                {u.nombre}
-                                <span className="text-sm text-[#9CA3AF]">({u.rol})</span>
-                              </span>
-                            ))}
-                          </div>
-                        )}
+                        <p className="font-mono text-sm font-bold text-[#F5F3EA]">
+                          USD {p.npt_usd.toLocaleString("es-AR")}
+                        </p>
+                      </div>
+
+                      <div className={`rounded-xl border p-3 ${pRiskColor}`}>
+                        <p className="text-sm font-semibold opacity-85">Estado</p>
+                        <p className="mt-0.5 text-sm font-extrabold leading-snug">
+                          {p.riesgo_motivo}
+                        </p>
+                        <p className="mt-1 text-sm opacity-85">
+                          {p.total_eventos} eventos · {p.total_alertas} alertas
+                        </p>
                       </div>
                     </div>
 
-                    <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-[#242936] pt-4">
+                    <div className="mt-4">
+                      <p className="mb-2 text-sm font-bold text-[#9CA3AF]">
+                        Cuadrilla y HSE ({p.asignados.length})
+                      </p>
+                      {p.asignados.length === 0 ? (
+                        <p className="text-sm italic text-[#9CA3AF]/70">
+                          Sin personal activo asignado.
+                        </p>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {p.asignados.map((u) => (
+                            <span
+                              key={u.id}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#232834] bg-[#0B0D11] px-2.5 py-1 text-sm font-semibold text-[#F5F3EA]"
+                            >
+                              {u.nombre}
+                              <span className="text-sm text-[#9CA3AF]">({u.rol})</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="mt-5 space-y-2 border-t border-[#232834] pt-4">
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
                         onClick={() => {
                           const option = auth.pozosDisponibles.find((x) => x.id === p.id);
                           if (option) void handleSelectWell(option, true);
                         }}
-                        className="h-11 flex-1 rounded-xl border border-[#242936] bg-[#0B0D11] px-3 text-sm font-bold text-[#F5F3EA] transition hover:border-[#323949]"
+                        className="h-11 flex-1 rounded-xl border border-[#232834] bg-[#0B0D11] px-3 text-sm font-bold text-[#F5F3EA] transition hover:border-[#323949]"
                       >
                         Ver Bitácora
                       </button>
 
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadPdf({ id: p.id, codigo: p.codigo })}
+                        disabled={busyAction !== null}
+                        title="Descargar Informe PDF"
+                        className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#232834] bg-[#0B0D11] text-[#F5F3EA] hover:border-[#323949]"
+                      >
+                        <Download className="h-4 w-4" />
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openEditPozoModal(p)}
+                        className="inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-xl border border-[#232834] bg-[#1A1E28] px-3 text-sm font-bold text-[#F5F3EA] transition hover:border-[#323949]"
+                      >
+                        <Pencil className="h-4 w-4 text-[#9CA3AF]" />
+                        Editar Pozo y Cuadrilla
+                      </button>
+
                       {p.estado === "ACTIVO" && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => openAssignModal(p.id)}
-                            className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#242936] bg-[#0B0D11] text-[#F5F3EA] hover:border-[#323949]"
-                            title="Asignar personal"
-                          >
-                            <UserPlus className="h-5 w-5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busyAction !== null}
-                            onClick={() => void handleClosePozo(p)}
-                            className="inline-flex h-11 items-center gap-1.5 rounded-xl border border-red-500/35 bg-red-500/10 px-3 text-sm font-bold text-red-200 transition hover:bg-red-500/20 disabled:opacity-50"
-                          >
-                            <Archive className="h-4 w-4" />
-                            Cerrar Pozo
-                          </button>
-                        </>
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleClosePozo(p)}
+                          className="inline-flex h-11 items-center gap-1.5 rounded-xl border border-red-500/35 bg-red-500/10 px-3 text-sm font-bold text-red-200 transition hover:bg-red-500/20 disabled:opacity-50"
+                        >
+                          <Archive className="h-4 w-4" />
+                          Cerrar
+                        </button>
                       )}
                     </div>
-                  </article>
-                );
-              })}
-            </div>
-          </main>
-        ) : (
-          /* ==================== VISTA DETALLE DE POZO ==================== */
-          <main
-            className={`mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 flex-col gap-4 overflow-hidden p-2.5 md:p-5 lg:grid lg:overflow-visible ${
-              showIotPanel
-                ? "lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_240px]"
-                : "lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]"
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </main>
+      ) : (
+        /* ==================== VISTA DETALLE DE POZO ==================== */
+        <main
+          className={`mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 flex-col gap-4 overflow-hidden p-2.5 md:p-5 lg:grid lg:overflow-visible ${
+            hasRightPanel
+              ? "lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_270px]"
+              : "lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]"
+          }`}
+        >
+          {/* ==================== TAB 1: CHAT CHE, RAÚL ==================== */}
+          <section
+            className={`min-h-0 flex-1 flex-col rounded-2xl border border-[#232834] bg-[#13161D] lg:h-[calc(100vh-11.5rem)] ${
+              activeTab === "chat" ? "flex" : "hidden lg:flex"
             }`}
           >
-            {/* ==================== TAB 1: CHAT CHE, RAÚL ==================== */}
-            <section
-              className={`min-h-0 flex-1 flex-col rounded-2xl border border-[#242936] bg-[#14171F] lg:h-[calc(100vh-16rem)] ${
-                activeTab === "chat" ? "flex" : "hidden lg:flex"
-              }`}
-            >
-              {/* Cabecera del Chat */}
-              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#242936] px-3.5 py-2.5 md:px-4 md:py-3">
-                <div className="flex items-center gap-2">
-                  <MessageSquare className="h-5 w-5 text-[#9CA3AF]" />
-                  <h2 className="text-base font-bold text-[#F5F3EA]">
-                    {isClosedWell ? "Consulta Histórica" : 'Chat "Che, Raúl"'}
-                  </h2>
-                </div>
-
-                {!isReadOnlyWell ? (
-                  <div className="inline-flex rounded-xl border border-[#242936] bg-[#0B0D11] p-0.5 text-sm font-bold">
-                    <button
-                      type="button"
-                      onClick={() => setChatMode("reporte")}
-                      className={`rounded-lg px-3 py-1 transition ${
-                        chatMode === "reporte"
-                          ? "bg-[#A3F700] text-[#0B0D11]"
-                          : "text-[#9CA3AF] hover:text-[#F5F3EA]"
-                      }`}
-                    >
-                      Reportar
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setChatMode("consulta")}
-                      className={`rounded-lg px-3 py-1 transition ${
-                        chatMode === "consulta"
-                          ? "bg-[#A3F700] text-[#0B0D11]"
-                          : "text-[#9CA3AF] hover:text-[#F5F3EA]"
-                      }`}
-                    >
-                      Relevo
-                    </button>
-                  </div>
-                ) : (
-                  <span className="rounded-full border border-amber-400/40 bg-amber-500/15 px-3 py-0.5 text-sm font-bold text-amber-200">
-                    Solo Consulta
-                  </span>
-                )}
+            {/* Cabecera del Chat */}
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#232834] px-3.5 py-2.5 md:px-4 md:py-3">
+              <div className="flex items-center gap-2">
+                <MessageSquare className="h-5 w-5 text-[#9CA3AF]" />
+                <h2 className="text-base font-bold text-[#F5F3EA]">
+                  {isClosedWell ? "Consulta Histórica" : 'Chat "Che, Raúl"'}
+                </h2>
               </div>
 
-              {/* Banner de Relevo de Cuadrilla */}
-              {activePozo?.estado === "ACTIVO" && cuadrilla.length > 0 && (
-                <div className="shrink-0 border-b border-[#242936] bg-[#0B0D11]/60 px-3.5 py-2 md:px-4 md:py-2.5">
+              {!isReadOnlyWell ? (
+                <div className="inline-flex rounded-xl border border-[#232834] bg-[#0B0D11] p-0.5 text-sm font-bold">
                   <button
                     type="button"
-                    onClick={() => setMobileCrewExpanded((v) => !v)}
-                    className="flex w-full items-center justify-between gap-2 text-left md:pointer-events-none"
+                    onClick={() => setChatMode("reporte")}
+                    className={`rounded-lg px-3 py-1 transition ${
+                      chatMode === "reporte"
+                        ? "bg-[#A3F700] text-[#0B0D11]"
+                        : "text-[#9CA3AF] hover:text-[#F5F3EA]"
+                    }`}
                   >
-                    <div className="flex min-w-0 items-center gap-2 text-sm">
-                      <Users className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
-                      <span className="truncate font-semibold text-[#F5F3EA]">
-                        Cuadrilla ({cuadrilla.length}):{" "}
-                        <span className="font-normal text-[#9CA3AF]">
-                          {cuadrilla.map((m) => m.nombre.split(" ")[0]).join(", ")}
+                    Reportar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setChatMode("consulta")}
+                    className={`rounded-lg px-3 py-1 transition ${
+                      chatMode === "consulta"
+                        ? "bg-[#A3F700] text-[#0B0D11]"
+                        : "text-[#9CA3AF] hover:text-[#F5F3EA]"
+                    }`}
+                  >
+                    Relevo
+                  </button>
+                </div>
+              ) : (
+                <span className="rounded-full border border-amber-400/40 bg-amber-500/15 px-3 py-0.5 text-sm font-bold text-amber-200">
+                  Solo Consulta
+                </span>
+              )}
+            </div>
+
+            {/* Banner de Relevo de Cuadrilla */}
+            {activePozo?.estado === "ACTIVO" && cuadrilla.length > 0 && (
+              <div className="shrink-0 border-b border-[#232834] bg-[#0B0D11]/60 px-3.5 py-2 md:px-4 md:py-2.5">
+                <button
+                  type="button"
+                  onClick={() => setMobileCrewExpanded((v) => !v)}
+                  className="flex w-full items-center justify-between gap-2 text-left md:pointer-events-none"
+                >
+                  <div className="flex min-w-0 items-center gap-2 text-sm">
+                    <Users className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
+                    <span className="truncate font-semibold text-[#F5F3EA]">
+                      Cuadrilla ({cuadrilla.length}):{" "}
+                      <span className="font-normal text-[#9CA3AF]">
+                        {cuadrilla.map((m) => m.nombre.split(" ")[0]).join(", ")}
+                      </span>
+                    </span>
+                  </div>
+                  <span className="shrink-0 text-[#9CA3AF] md:hidden">
+                    {mobileCrewExpanded ? (
+                      <ChevronUp className="h-4 w-4" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4" />
+                    )}
+                  </span>
+                </button>
+
+                <div
+                  className={`${
+                    mobileCrewExpanded ? "mt-2 block" : "hidden"
+                  } md:mt-2 md:block`}
+                >
+                  <div className="flex flex-wrap gap-1.5">
+                    {cuadrilla.map((member) => {
+                      const isMe = member.id === auth.usuario.id;
+                      return (
+                        <span
+                          key={member.id}
+                          className={`rounded-lg px-2.5 py-0.5 text-sm font-semibold ${
+                            isMe
+                              ? "border border-[#323949] bg-[#222733] text-[#F5F3EA]"
+                              : "border border-[#232834] bg-[#13161D] text-[#9CA3AF]"
+                          }`}
+                        >
+                          {member.nombre} ({member.rol === "HSE" ? "HSE" : isMe ? "Vos" : "Turno"})
                         </span>
+                      );
+                    })}
+                  </div>
+
+                  {ultimoRelevo && (
+                    <div className="mt-2 rounded-xl border border-[#232834] bg-[#1A1E28] px-3 py-2 text-sm text-[#F5F3EA]">
+                      <span className="mr-2 font-bold text-amber-300">
+                        Pendiente relevo:
+                      </span>
+                      <span className="text-[#F5F3EA]/95">
+                        {ultimoRelevo.operador} — {ultimoRelevo.resumen_tecnico}
                       </span>
                     </div>
-                    <span className="shrink-0 text-[#9CA3AF] md:hidden">
-                      {mobileCrewExpanded ? (
-                        <ChevronUp className="h-4 w-4" />
-                      ) : (
-                        <ChevronDown className="h-4 w-4" />
-                      )}
-                    </span>
-                  </button>
-
-                  <div
-                    className={`${
-                      mobileCrewExpanded ? "mt-2 block" : "hidden"
-                    } md:mt-2 md:block`}
-                  >
-                    <div className="flex flex-wrap gap-1.5">
-                      {cuadrilla.map((member) => {
-                        const isMe = member.id === auth.usuario.id;
-                        return (
-                          <span
-                            key={member.id}
-                            className={`rounded-lg px-2.5 py-0.5 text-sm font-semibold ${
-                              isMe
-                                ? "border border-[#323949] bg-[#222733] text-[#F5F3EA]"
-                                : "border border-[#242936] bg-[#14171F] text-[#9CA3AF]"
-                            }`}
-                          >
-                            {member.nombre} ({member.rol === "HSE" ? "HSE" : isMe ? "Vos" : "Turno"})
-                          </span>
-                        );
-                      })}
-                    </div>
-
-                    {ultimoRelevo && (
-                      <div className="mt-2 rounded-xl border border-[#242936] bg-[#1A1E28] px-3 py-2 text-sm text-[#F5F3EA]">
-                        <span className="mr-2 font-bold text-amber-300">
-                          Pendiente relevo:
-                        </span>
-                        <span className="text-[#F5F3EA]/95">
-                          {ultimoRelevo.operador} — {ultimoRelevo.resumen_tecnico}
-                        </span>
-                      </div>
-                    )}
-                  </div>
+                  )}
                 </div>
-              )}
+              </div>
+            )}
 
-              {/* Historial de Mensajes */}
-              <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-3.5 md:p-4">
-                {messages.map((msg) => {
-                  if (msg.sender === "system") {
-                    return (
-                      <div key={msg.id} className="flex justify-center">
-                        <div className="max-w-[94%] rounded-xl border border-[#242936] bg-[#0B0D11] px-3.5 py-2 text-center text-sm text-[#9CA3AF]">
-                          <span className="font-bold text-[#F5F3EA]">{msg.author}</span>
-                          <span className="mx-1.5">·</span>
-                          <span>{msg.text}</span>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  const isUser = msg.sender === "user";
+            {/* Historial de Mensajes */}
+            <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-3.5 md:p-4">
+              {messages.map((msg) => {
+                if (msg.sender === "system") {
                   return (
-                    <div
-                      key={msg.id}
-                      className={`flex items-end gap-2.5 ${
-                        isUser ? "flex-row-reverse" : "flex-row"
-                      }`}
-                    >
-                      {isUser ? (
-                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#323949] bg-[#222733] text-sm font-bold text-[#F5F3EA]">
-                          {getInitials(msg.author)}
-                        </div>
-                      ) : (
-                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#242936] bg-[#0B0D11] p-1">
-                          <BrandIsotype className="h-6 w-6" cutoutColor="#0B0D11" />
-                        </div>
-                      )}
-
-                      <div
-                        className={`max-w-[84%] rounded-2xl px-4 py-3 text-base leading-relaxed ${
-                          isUser
-                            ? "rounded-br-md border border-[#323949] bg-[#222733] text-[#F5F3EA]"
-                            : "rounded-bl-md border border-[#242936] bg-[#1A1E28] text-[#F5F3EA]"
-                        }`}
-                      >
-                        <div className="mb-1 flex items-center justify-between gap-4 text-sm text-[#9CA3AF]">
-                          <span className="font-bold text-[#F5F3EA]/90">{msg.author}</span>
-                          <span className="font-mono">{formatTime(msg.timestamp)}</span>
-                        </div>
-
-                        <p className="whitespace-pre-wrap">{msg.text}</p>
-
-                        {msg.fotoUrl && (
-                          <a
-                            href={resolveMediaUrl(msg.fotoUrl) || "#"}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="mt-2.5 block overflow-hidden rounded-xl border border-[#242936]"
-                          >
-                            <img
-                              src={resolveMediaUrl(msg.fotoUrl) || ""}
-                              alt="Evidencia adjunta"
-                              className="max-h-48 w-full object-cover"
-                            />
-                          </a>
-                        )}
-
-                        {(msg.categoria || (canViewNpt && (msg.nptMinutos ?? 0) > 0)) && (
-                          <div className="mt-2.5 flex flex-wrap gap-2">
-                            {msg.categoria && (
-                              <span className="rounded-md border border-[#323949] bg-[#0B0D11] px-2.5 py-0.5 text-sm font-semibold text-[#9CA3AF]">
-                                {msg.categoria}
-                              </span>
-                            )}
-                            {canViewNpt && (msg.nptMinutos ?? 0) > 0 && (
-                              <span className="rounded-md bg-amber-400/20 px-2.5 py-0.5 text-sm font-bold text-amber-200">
-                                NPT {msg.nptMinutos} min
-                              </span>
-                            )}
-                          </div>
-                        )}
+                    <div key={msg.id} className="flex justify-center">
+                      <div className="max-w-[94%] rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 py-2 text-center text-sm text-[#9CA3AF]">
+                        <span className="font-bold text-[#F5F3EA]">{msg.author}</span>
+                        <span className="mx-1.5">·</span>
+                        <span>{msg.text}</span>
                       </div>
                     </div>
                   );
-                })}
+                }
 
-                {sendingChat && (
-                  <div className="flex items-end gap-2.5">
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#242936] bg-[#0B0D11] p-1">
-                      <BrandIsotype className="h-6 w-6" cutoutColor="#0B0D11" />
-                    </div>
-                    <div className="rounded-2xl rounded-bl-md border border-[#242936] bg-[#1A1E28] px-4 py-3 text-base text-[#9CA3AF]">
-                      Che, Raúl está analizando...
-                    </div>
-                  </div>
-                )}
-                <div ref={chatEndRef} />
-              </div>
-
-              {/* Chips rápidos */}
-              {quickChips.length > 0 && (
-                <div className="shrink-0 border-t border-[#242936] bg-[#0B0D11]/55 px-3.5 py-2">
-                  <div className="flex gap-2 overflow-x-auto pb-0.5">
-                    {quickChips.map((chip) => (
-                      <button
-                        key={chip}
-                        type="button"
-                        disabled={sendingChat}
-                        onClick={() => void sendChatPayload(chip, null, null, "consulta")}
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#242936] bg-[#14171F] px-3.5 py-1.5 text-sm font-medium text-[#F5F3EA] transition hover:border-[#323949] hover:bg-[#1A1E28] disabled:opacity-50"
-                      >
-                        <Sparkles className="h-3.5 w-3.5 text-[#9CA3AF]" />
-                        {chip}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Vista previa foto pendiente */}
-              {pendingPhotoUrl && !isReadOnlyWell && chatMode === "reporte" && (
-                <div className="flex shrink-0 items-center justify-between border-t border-[#242936] bg-[#0B0D11] px-3.5 py-2">
-                  <div className="flex items-center gap-3">
-                    <img
-                      src={resolveMediaUrl(pendingPhotoUrl) || ""}
-                      alt="Vista previa"
-                      className="h-11 w-11 rounded-lg border border-[#242936] object-cover"
-                    />
-                    <span className="text-sm font-semibold text-[#F5F3EA]">
-                      Foto lista para enviar
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setPendingPhotoUrl(null)}
-                    className="p-2 text-[#9CA3AF] hover:text-[#F5F3EA]"
+                const isUser = msg.sender === "user";
+                return (
+                  <div
+                    key={msg.id}
+                    className={`flex items-end gap-2.5 ${
+                      isUser ? "flex-row-reverse" : "flex-row"
+                    }`}
                   >
-                    <X className="h-5 w-5" />
-                  </button>
-                </div>
-              )}
+                    {isUser ? (
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#323949] bg-[#222733] text-sm font-bold text-[#F5F3EA]">
+                        {getInitials(msg.author)}
+                      </div>
+                    ) : (
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#232834] bg-[#0B0D11] p-1">
+                        <BrandIsotype className="h-6 w-6" cutoutColor="#0B0D11" />
+                      </div>
+                    )}
 
-              {/* Barra de entrada sin recortes */}
-              <form
-                onSubmit={handleChatSubmit}
-                className="flex shrink-0 items-center gap-2 border-t border-[#242936] p-3"
-              >
-                {!isReadOnlyWell && chatMode === "reporte" && (
-                  <>
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept="image/jpeg,image/png,image/webp"
-                      capture="environment"
-                      onChange={handlePhotoSelected}
-                      className="hidden"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      disabled={uploadingPhoto || sendingChat}
-                      aria-label="Adjuntar foto"
-                      className="flex h-12 min-h-[48px] w-12 min-w-[48px] shrink-0 items-center justify-center rounded-xl border border-[#242936] bg-[#0B0D11] text-[#F5F3EA] transition hover:border-[#323949] disabled:opacity-50"
+                    <div
+                      className={`max-w-[84%] rounded-2xl px-4 py-3 text-base leading-relaxed ${
+                        isUser
+                          ? "rounded-br-md border border-[#323949] bg-[#222733] text-[#F5F3EA]"
+                          : "rounded-bl-md border border-[#232834] bg-[#1A1E28] text-[#F5F3EA]"
+                      }`}
                     >
-                      <Camera
-                        className={`h-5 w-5 ${
-                          uploadingPhoto ? "animate-pulse text-[#A3F700]" : ""
-                        }`}
-                      />
-                    </button>
-                  </>
-                )}
+                      <div className="mb-1 flex items-center justify-between gap-4 text-sm text-[#9CA3AF]">
+                        <span className="font-bold text-[#F5F3EA]/90">{msg.author}</span>
+                        <span className="font-mono">{formatTime(msg.timestamp)}</span>
+                      </div>
 
-                <input
-                  type="text"
-                  value={inputText}
-                  onChange={(e) => setInputText(e.target.value)}
-                  placeholder={
-                    isClosedWell
-                      ? "Consultá el historial..."
-                      : isGerencia || chatMode === "consulta"
-                      ? "Preguntá sobre el turno..."
-                      : "Escribí una novedad..."
-                  }
-                  disabled={sendingChat}
-                  className="h-12 min-h-[48px] min-w-0 flex-1 rounded-xl border border-[#242936] bg-[#0B0D11] px-3.5 text-base text-[#F5F3EA] placeholder-[#9CA3AF] outline-none transition focus:border-[#A3F700]"
-                />
+                      <p className="whitespace-pre-wrap">{msg.text}</p>
 
-                {(inputText.trim() || isReadOnlyWell || chatMode === "consulta") && (
-                  <button
-                    type="submit"
-                    disabled={sendingChat || !inputText.trim()}
-                    aria-label="Enviar mensaje"
-                    className="flex h-12 min-h-[48px] w-12 min-w-[48px] shrink-0 items-center justify-center rounded-xl bg-[#A3F700] text-[#0B0D11] shadow-md shadow-[#A3F700]/20 transition hover:bg-[#b5ff2e] disabled:opacity-40"
-                  >
-                    <Send className="h-5 w-5" />
-                  </button>
-                )}
+                      {msg.fotoUrl && (
+                        <a
+                          href={resolveMediaUrl(msg.fotoUrl) || "#"}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="mt-2.5 block overflow-hidden rounded-xl border border-[#232834]"
+                        >
+                          <img
+                            src={resolveMediaUrl(msg.fotoUrl) || ""}
+                            alt="Evidencia adjunta"
+                            className="max-h-48 w-full object-cover"
+                          />
+                        </a>
+                      )}
 
-                {!isReadOnlyWell && chatMode === "reporte" && !inputText.trim() && (
-                  <AudioRecorder
-                    disabled={sendingChat}
-                    onAudioReady={(b64, mimeType) =>
-                      void sendChatPayload("", b64, mimeType, "reporte")
-                    }
-                  />
-                )}
-              </form>
-            </section>
-
-            {/* ==================== TAB 2 & 3 (ALERTAS + BITÁCORA) ==================== */}
-            <div
-              className={`min-h-0 flex-1 flex-col gap-4 overflow-y-auto lg:flex lg:h-[calc(100vh-16rem)] lg:pr-1 ${
-                activeTab === "alertas" || activeTab === "bitacora"
-                  ? "flex"
-                  : "hidden lg:flex"
-              }`}
-            >
-              {/* ALERTAS */}
-              <section
-                className={`rounded-2xl border border-[#242936] bg-[#14171F] p-4 ${
-                  activeTab === "alertas" ? "block" : "hidden lg:block"
-                }`}
-              >
-                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <AlertTriangle className="h-5 w-5 text-amber-300" />
-                    <h2 className="text-base font-bold text-[#F5F3EA]">
-                      Alertas ({filteredAlerts.length})
-                    </h2>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {(["TODOS", "ENERGIA", "LOGISTICA", "HSE"] as const).map((axis) => (
-                      <button
-                        key={axis}
-                        type="button"
-                        onClick={() => setAxisFilter(axis)}
-                        className={`rounded-lg px-2.5 py-1 text-sm font-bold transition ${
-                          axisFilter === axis
-                            ? "bg-[#A3F700] text-[#0B0D11]"
-                            : "border border-[#242936] bg-[#0B0D11] text-[#9CA3AF] hover:text-[#F5F3EA]"
-                        }`}
-                      >
-                        {axis}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {filteredAlerts.length === 0 ? (
-                  <p className="rounded-xl border border-[#242936] bg-[#0B0D11] px-4 py-5 text-center text-base text-[#9CA3AF]">
-                    Sin alertas para el filtro seleccionado.
-                  </p>
-                ) : (
-                  <div className="space-y-3">
-                    {filteredAlerts.map((al) => (
-                      <article
-                        key={al.id}
-                        className={`rounded-xl border p-4 ${
-                          al.severidad === "ROJA"
-                            ? "border-red-500/40 bg-red-500/10"
-                            : "border-amber-400/40 bg-amber-500/10"
-                        }`}
-                      >
-                        <div className="mb-1.5 flex items-center justify-between gap-2">
-                          <span className="rounded-md border border-[#242936] bg-[#0B0D11] px-2.5 py-0.5 text-sm font-bold text-[#F5F3EA]">
-                            {al.eje}
-                          </span>
-                          <span
-                            className={`text-sm font-bold uppercase ${
-                              al.severidad === "ROJA" ? "text-red-300" : "text-amber-200"
-                            }`}
-                          >
-                            {al.severidad} · {formatTime(al.created_at)}
-                          </span>
-                        </div>
-                        <h3 className="text-base font-bold text-[#F5F3EA]">{al.titulo}</h3>
-                        <p className="mt-1 text-base leading-relaxed text-[#F5F3EA]/90">
-                          {al.descripcion}
-                        </p>
-                      </article>
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              {/* BITÁCORA */}
-              <section
-                className={`flex-1 rounded-2xl border border-[#242936] bg-[#14171F] p-4 ${
-                  activeTab === "bitacora" ? "block" : "hidden lg:block"
-                }`}
-              >
-                <div className="mb-3 flex items-center justify-between">
-                  <h2 className="text-base font-bold text-[#F5F3EA]">
-                    Bitácora ({eventos.length})
-                  </h2>
-                  <span className="text-sm text-[#9CA3AF]">SHA-256</span>
-                </div>
-
-                {eventos.length === 0 ? (
-                  <p className="rounded-xl border border-[#242936] bg-[#0B0D11] px-4 py-6 text-center text-base text-[#9CA3AF]">
-                    Sin eventos registrados en este pozo.
-                  </p>
-                ) : (
-                  <ol className="relative space-y-3 border-l-2 border-[#242936] pl-4">
-                    {eventos.map((ev) => (
-                      <li
-                        key={ev.id}
-                        className="relative rounded-xl border border-[#242936] bg-[#1A1E28] p-4"
-                      >
-                        <span className="absolute -left-[23px] top-5 h-3 w-3 rounded-full bg-[#323949] ring-4 ring-[#14171F]" />
-                        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="rounded border border-[#323949] bg-[#0B0D11] px-2 py-0.5 text-sm font-bold text-[#F5F3EA]">
-                              {ev.categoria}
+                      {(msg.categoria || (canViewNpt && (msg.nptMinutos ?? 0) > 0)) && (
+                        <div className="mt-2.5 flex flex-wrap gap-2">
+                          {msg.categoria && (
+                            <span className="rounded-md border border-[#323949] bg-[#0B0D11] px-2.5 py-0.5 text-sm font-semibold text-[#9CA3AF]">
+                              {msg.categoria}
                             </span>
-                            <span className="text-base font-bold text-[#F5F3EA]">
-                              {ev.operador}
-                            </span>
-                          </div>
-                          <span className="font-mono text-sm text-[#9CA3AF]">
-                            {formatTime(ev.created_at)}
-                          </span>
-                        </div>
-
-                        <p className="text-base leading-relaxed text-[#F5F3EA]/90">
-                          {ev.resumen_tecnico}
-                        </p>
-
-                        {ev.foto_url && (
-                          <a
-                            href={resolveMediaUrl(ev.foto_url) || "#"}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="mt-3 block overflow-hidden rounded-xl border border-[#242936]"
-                          >
-                            <img
-                              src={resolveMediaUrl(ev.foto_url) || ""}
-                              alt={`Evidencia evento ${ev.id}`}
-                              className="max-h-40 w-full object-cover"
-                            />
-                          </a>
-                        )}
-
-                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                          <span className="rounded-lg border border-[#242936] bg-[#14171F] px-2.5 py-0.5 font-mono text-sm text-[#9CA3AF]">
-                            #{ev.hash_integridad}
-                          </span>
-                          {canViewNpt && ev.npt_minutos > 0 && (
-                            <span className="rounded-lg bg-amber-400/20 px-2.5 py-0.5 text-sm font-bold text-amber-200">
-                              NPT {ev.npt_minutos} min
+                          )}
+                          {canViewNpt && (msg.nptMinutos ?? 0) > 0 && (
+                            <span className="rounded-md bg-amber-400/20 px-2.5 py-0.5 text-sm font-bold text-amber-200">
+                              NPT {msg.nptMinutos} min
                             </span>
                           )}
                         </div>
-                      </li>
-                    ))}
-                  </ol>
-                )}
-              </section>
-            </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
 
-            {/* ==================== TAB 4: SIMULADOR IoT ==================== */}
-            {showIotPanel && (
-              <aside
-                className={`flex-col gap-3 overflow-y-auto rounded-2xl border border-[#242936] bg-[#14171F] p-4 lg:h-fit ${
-                  activeTab === "iot" ? "flex flex-1" : "hidden lg:flex"
-                }`}
-              >
-                <div className="flex items-center gap-2 border-b border-[#242936] pb-3">
-                  <Cpu className="h-5 w-5 shrink-0 text-[#9CA3AF]" />
-                  <div>
-                    <h2 className="text-base font-bold text-[#F5F3EA]">Simulador IoT</h2>
-                    <p className="text-sm text-[#9CA3AF]">Telemetría en vivo</p>
+              {sendingChat && (
+                <div className="flex items-end gap-2.5">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#232834] bg-[#0B0D11] p-1">
+                    <BrandIsotype className="h-6 w-6" cutoutColor="#0B0D11" />
+                  </div>
+                  <div className="rounded-2xl rounded-bl-md border border-[#232834] bg-[#1A1E28] px-4 py-3 text-base text-[#9CA3AF]">
+                    Che, Raúl está analizando...
                   </div>
                 </div>
-
-                <div className="space-y-3">
-                  <button
-                    type="button"
-                    disabled={busyAction !== null}
-                    onClick={() =>
-                      void handleSimulateTelemetry(
-                        `Anemómetro ${activePozo?.codigo || "Pad"}`,
-                        68,
-                        "km/h",
-                        "iot-wind"
-                      )
-                    }
-                    className="flex min-h-[56px] w-full items-center justify-between gap-3 rounded-xl border border-[#242936] bg-[#1A1E28] p-3.5 text-left transition hover:border-[#323949] disabled:opacity-50"
-                  >
-                    <div>
-                      <p className="text-base font-bold text-[#F5F3EA]">Viento 68 km/h</p>
-                      <p className="text-sm text-[#9CA3AF]">Alerta HSE Roja</p>
-                    </div>
-                    <Wind className="h-5 w-5 shrink-0 text-[#9CA3AF]" />
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={busyAction !== null}
-                    onClick={() =>
-                      void handleSimulateTelemetry(
-                        `Manifold ${activePozo?.set_activo || "SET"}`,
-                        9800,
-                        "psi",
-                        "iot-pressure"
-                      )
-                    }
-                    className="flex min-h-[56px] w-full items-center justify-between gap-3 rounded-xl border border-[#242936] bg-[#1A1E28] p-3.5 text-left transition hover:border-[#323949] disabled:opacity-50"
-                  >
-                    <div>
-                      <p className="text-base font-bold text-[#F5F3EA]">Presión 9800 psi</p>
-                      <p className="text-sm text-[#9CA3AF]">Alerta Energía Roja</p>
-                    </div>
-                    <Gauge className="h-5 w-5 shrink-0 text-[#9CA3AF]" />
-                  </button>
-                </div>
-              </aside>
-            )}
-          </main>
-        )}
-
-        {/* ==================== NAVEGACIÓN INFERIOR MÓVIL (14px LEGIBLE) ==================== */}
-        {inDetailView && (
-          <nav className="shrink-0 border-t border-[#242936] bg-[#0B0D11] lg:hidden">
-            <div className={`grid ${showIotPanel ? "grid-cols-4" : "grid-cols-3"}`}>
-              <button
-                type="button"
-                onClick={() => setActiveTab("chat")}
-                className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
-                  activeTab === "chat"
-                    ? "border-t-2 border-[#A3F700] text-[#A3F700]"
-                    : "text-[#9CA3AF]"
-                }`}
-              >
-                <MessageSquare className="h-5 w-5" />
-                <span>Chat</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveTab("alertas")}
-                className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
-                  activeTab === "alertas"
-                    ? "border-t-2 border-[#A3F700] text-[#A3F700]"
-                    : "text-[#9CA3AF]"
-                }`}
-              >
-                <AlertTriangle className="h-5 w-5" />
-                <span>Alertas ({totalAlerts})</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveTab("bitacora")}
-                className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
-                  activeTab === "bitacora"
-                    ? "border-t-2 border-[#A3F700] text-[#A3F700]"
-                    : "text-[#9CA3AF]"
-                }`}
-              >
-                <ClipboardList className="h-5 w-5" />
-                <span>Bitácora</span>
-              </button>
-
-              {showIotPanel && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("iot")}
-                  className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
-                    activeTab === "iot"
-                      ? "border-t-2 border-[#A3F700] text-[#A3F700]"
-                      : "text-[#9CA3AF]"
-                  }`}
-                >
-                  <Cpu className="h-5 w-5" />
-                  <span>IoT</span>
-                </button>
               )}
+              <div ref={chatEndRef} />
             </div>
-          </nav>
-        )}
 
-        {/* ==================== MODAL GERENCIA: ASIGNAR CUADRILLA Y HSE ==================== */}
-        {showAssignModal && isGerencia && (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-            onClick={() => setShowAssignModal(false)}
-          >
-            <div
-              className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-[#242936] bg-[#14171F] p-6 shadow-2xl"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="mb-4 flex items-center justify-between border-b border-[#242936] pb-3">
-                <div>
-                  <h2 className="text-lg font-bold text-[#F5F3EA]">
-                    Asignar Cuadrilla y HSE
-                  </h2>
-                  <p className="text-sm text-[#9CA3AF]">
-                    Supervisores pasan a historial en su pozo anterior; HSE admite múltiples pozos
-                  </p>
+            {/* Chips rápidos */}
+            {quickChips.length > 0 && (
+              <div className="shrink-0 border-t border-[#232834] bg-[#0B0D11]/55 px-3.5 py-2">
+                <div className="flex gap-2 overflow-x-auto pb-0.5">
+                  {quickChips.map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      disabled={sendingChat}
+                      onClick={() => void sendChatPayload(chip, null, null, "consulta")}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#232834] bg-[#13161D] px-3.5 py-1.5 text-sm font-medium text-[#F5F3EA] transition hover:border-[#323949] hover:bg-[#1A1E28] disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 text-[#9CA3AF]" />
+                      {chip}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Vista previa foto pendiente */}
+            {pendingPhotoUrl && !isReadOnlyWell && chatMode === "reporte" && (
+              <div className="flex shrink-0 items-center justify-between border-t border-[#232834] bg-[#0B0D11] px-3.5 py-2">
+                <div className="flex items-center gap-3">
+                  <img
+                    src={resolveMediaUrl(pendingPhotoUrl) || ""}
+                    alt="Vista previa"
+                    className="h-11 w-11 rounded-lg border border-[#232834] object-cover"
+                  />
+                  <span className="text-sm font-semibold text-[#F5F3EA]">
+                    Foto lista para enviar
+                  </span>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setShowAssignModal(false)}
-                  className="rounded-lg p-2 text-[#9CA3AF] hover:bg-[#1A1E28]"
+                  onClick={() => setPendingPhotoUrl(null)}
+                  className="p-2 text-[#9CA3AF] hover:text-[#F5F3EA]"
                 >
                   <X className="h-5 w-5" />
                 </button>
               </div>
+            )}
 
-              <form onSubmit={handleAssignSubmit} className="space-y-4">
-                <div>
-                  <label className="mb-1.5 block text-sm font-bold text-[#9CA3AF]">
-                    Pozo Activo Destino
-                  </label>
-                  <select
-                    value={assignPozoId ?? ""}
-                    onChange={(e) => {
-                      const nextId = Number(e.target.value);
-                      setAssignPozoId(nextId);
-                      const pozoObj = adminOverview?.pozos.find((p) => p.id === nextId);
-                      setAssignUserIds(pozoObj ? pozoObj.asignados.map((u) => u.id) : []);
-                    }}
-                    className="h-12 w-full rounded-xl border border-[#242936] bg-[#0B0D11] px-3.5 text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
-                    required
+            {/* Barra de entrada sin recortes */}
+            <form
+              onSubmit={handleChatSubmit}
+              className="flex shrink-0 items-center gap-2 border-t border-[#232834] p-3"
+            >
+              {!isReadOnlyWell && chatMode === "reporte" && (
+                <>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    capture="environment"
+                    onChange={handlePhotoSelected}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={uploadingPhoto || sendingChat}
+                    aria-label="Adjuntar foto"
+                    className="flex h-12 min-h-[48px] w-12 min-w-[48px] shrink-0 items-center justify-center rounded-xl border border-[#232834] bg-[#0B0D11] text-[#F5F3EA] transition hover:border-[#323949] disabled:opacity-50"
                   >
-                    {(adminOverview?.pozos ?? [])
-                      .filter((p) => p.estado === "ACTIVO")
-                      .map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.codigo} — {p.set_activo} (Etapa {p.etapa_actual})
-                        </option>
-                      ))}
-                  </select>
-                </div>
+                    <Camera
+                      className={`h-5 w-5 ${
+                        uploadingPhoto ? "animate-pulse text-[#A3F700]" : ""
+                      }`}
+                    />
+                  </button>
+                </>
+              )}
 
+              <input
+                type="text"
+                value={inputText}
+                onChange={(e) => setInputText(e.target.value)}
+                placeholder={
+                  isClosedWell
+                    ? "Consultá el historial..."
+                    : isGerencia || chatMode === "consulta"
+                    ? "Preguntá sobre el turno..."
+                    : "Escribí una novedad..."
+                }
+                disabled={sendingChat}
+                className="h-12 min-h-[48px] min-w-0 flex-1 rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 text-base text-[#F5F3EA] placeholder-[#9CA3AF] outline-none transition focus:border-[#A3F700]"
+              />
+
+              {(inputText.trim() || isReadOnlyWell || chatMode === "consulta") && (
+                <button
+                  type="submit"
+                  disabled={sendingChat || !inputText.trim()}
+                  aria-label="Enviar mensaje"
+                  className="flex h-12 min-h-[48px] w-12 min-w-[48px] shrink-0 items-center justify-center rounded-xl bg-[#A3F700] text-[#0B0D11] shadow-md shadow-[#A3F700]/20 transition hover:bg-[#b5ff2e] disabled:opacity-40"
+                >
+                  <Send className="h-5 w-5" />
+                </button>
+              )}
+
+              {!isReadOnlyWell && chatMode === "reporte" && !inputText.trim() && (
+                <AudioRecorder
+                  disabled={sendingChat}
+                  onAudioReady={(b64, mimeType) =>
+                    void sendChatPayload("", b64, mimeType, "reporte")
+                  }
+                />
+              )}
+            </form>
+          </section>
+
+          {/* ==================== TAB 2 & 3 (ALERTAS + BITÁCORA) ==================== */}
+          <div
+            className={`min-h-0 flex-1 flex-col gap-4 overflow-y-auto lg:flex lg:h-[calc(100vh-11.5rem)] lg:pr-1 ${
+              activeTab === "alertas" || activeTab === "bitacora"
+                ? "flex"
+                : "hidden lg:flex"
+            }`}
+          >
+            {/* ALERTAS */}
+            <section
+              className={`rounded-2xl border border-[#232834] bg-[#13161D] p-4 ${
+                activeTab === "alertas" ? "block" : "hidden lg:block"
+              }`}
+            >
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="h-5 w-5 text-amber-300" />
+                  <h2 className="text-base font-bold text-[#F5F3EA]">
+                    Alertas ({filteredAlerts.length})
+                  </h2>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {(["TODOS", "ENERGIA", "LOGISTICA", "HSE"] as const).map((axis) => (
+                    <button
+                      key={axis}
+                      type="button"
+                      onClick={() => setAxisFilter(axis)}
+                      className={`rounded-lg px-2.5 py-1 text-sm font-bold transition ${
+                        axisFilter === axis
+                          ? "bg-[#A3F700] text-[#0B0D11]"
+                          : "border border-[#232834] bg-[#0B0D11] text-[#9CA3AF] hover:text-[#F5F3EA]"
+                      }`}
+                    >
+                      {axis}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {filteredAlerts.length === 0 ? (
+                <p className="rounded-xl border border-[#232834] bg-[#0B0D11] px-4 py-5 text-center text-base text-[#9CA3AF]">
+                  Sin alertas para el filtro seleccionado.
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {filteredAlerts.map((al) => (
+                    <article
+                      key={al.id}
+                      className={`rounded-xl border p-4 ${
+                        al.severidad === "ROJA"
+                          ? "border-red-500/40 bg-red-500/10"
+                          : "border-amber-400/40 bg-amber-500/10"
+                      }`}
+                    >
+                      <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <span className="rounded-md border border-[#232834] bg-[#0B0D11] px-2.5 py-0.5 text-sm font-bold text-[#F5F3EA]">
+                          {al.eje}
+                        </span>
+                        <span
+                          className={`text-sm font-bold uppercase ${
+                            al.severidad === "ROJA" ? "text-red-300" : "text-amber-200"
+                          }`}
+                        >
+                          {al.severidad} · {formatTime(al.created_at)}
+                        </span>
+                      </div>
+                      <h3 className="text-base font-bold text-[#F5F3EA]">{al.titulo}</h3>
+                      <p className="mt-1 text-base leading-relaxed text-[#F5F3EA]/90">
+                        {al.descripcion}
+                      </p>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* BITÁCORA */}
+            <section
+              className={`flex-1 rounded-2xl border border-[#232834] bg-[#13161D] p-4 ${
+                activeTab === "bitacora" ? "block" : "hidden lg:block"
+              }`}
+            >
+              <div className="mb-3 flex items-center justify-between">
+                <h2 className="text-base font-bold text-[#F5F3EA]">
+                  Bitácora ({eventos.length})
+                </h2>
+                <span className="text-sm text-[#9CA3AF]">SHA-256</span>
+              </div>
+
+              {eventos.length === 0 ? (
+                <p className="rounded-xl border border-[#232834] bg-[#0B0D11] px-4 py-6 text-center text-base text-[#9CA3AF]">
+                  Sin eventos registrados en este pozo.
+                </p>
+              ) : (
+                <ol className="relative space-y-3 border-l-2 border-[#232834] pl-4">
+                  {eventos.map((ev) => (
+                    <li
+                      key={ev.id}
+                      className="relative rounded-xl border border-[#232834] bg-[#1A1E28] p-4"
+                    >
+                      <span className="absolute -left-[23px] top-5 h-3 w-3 rounded-full bg-[#323949] ring-4 ring-[#13161D]" />
+                      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="rounded border border-[#323949] bg-[#0B0D11] px-2 py-0.5 text-sm font-bold text-[#F5F3EA]">
+                            {ev.categoria}
+                          </span>
+                          <span className="text-base font-bold text-[#F5F3EA]">
+                            {ev.operador}
+                          </span>
+                        </div>
+                        <span className="font-mono text-sm text-[#9CA3AF]">
+                          {formatTime(ev.created_at)}
+                        </span>
+                      </div>
+
+                      <p className="text-base leading-relaxed text-[#F5F3EA]/90">
+                        {ev.resumen_tecnico}
+                      </p>
+
+                      {ev.foto_url && (
+                        <a
+                          href={resolveMediaUrl(ev.foto_url) || "#"}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="mt-3 block overflow-hidden rounded-xl border border-[#232834]"
+                        >
+                          <img
+                            src={resolveMediaUrl(ev.foto_url) || ""}
+                            alt={`Evidencia evento ${ev.id}`}
+                            className="max-h-40 w-full object-cover"
+                          />
+                        </a>
+                      )}
+
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                        <span className="rounded-lg border border-[#232834] bg-[#13161D] px-2.5 py-0.5 font-mono text-sm text-[#9CA3AF]">
+                          #{ev.hash_integridad}
+                        </span>
+                        {canViewNpt && ev.npt_minutos > 0 && (
+                          <span className="rounded-lg bg-amber-400/20 px-2.5 py-0.5 text-sm font-bold text-amber-200">
+                            NPT {ev.npt_minutos} min
+                          </span>
+                        )}
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </section>
+          </div>
+
+          {/* ==================== COLUMNA DERECHA SUPERVISOR: SIMULADOR IoT ==================== */}
+          {showIotPanel && (
+            <aside
+              className={`flex-col gap-3 overflow-y-auto rounded-2xl border border-[#232834] bg-[#13161D] p-4 lg:h-fit ${
+                activeTab === "iot" ? "flex flex-1" : "hidden lg:flex"
+              }`}
+            >
+              <div className="flex items-center gap-2 border-b border-[#232834] pb-3">
+                <Cpu className="h-5 w-5 shrink-0 text-[#9CA3AF]" />
                 <div>
+                  <h2 className="text-base font-bold text-[#F5F3EA]">Simulador IoT</h2>
+                  <p className="text-sm text-[#9CA3AF]">Telemetría en vivo</p>
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void handleSimulateTelemetry(
+                      `Anemómetro ${activePozo?.codigo || "Pad"}`,
+                      68,
+                      "km/h",
+                      "iot-wind"
+                    )
+                  }
+                  className="flex min-h-[56px] w-full items-center justify-between gap-3 rounded-xl border border-[#232834] bg-[#1A1E28] p-3.5 text-left transition hover:border-[#323949] disabled:opacity-50"
+                >
+                  <div>
+                    <p className="text-base font-bold text-[#F5F3EA]">Viento 68 km/h</p>
+                    <p className="text-sm text-[#9CA3AF]">Alerta HSE Roja</p>
+                  </div>
+                  <Wind className="h-5 w-5 shrink-0 text-[#9CA3AF]" />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void handleSimulateTelemetry(
+                      `Manifold ${activePozo?.set_activo || "SET"}`,
+                      9800,
+                      "psi",
+                      "iot-pressure"
+                    )
+                  }
+                  className="flex min-h-[56px] w-full items-center justify-between gap-3 rounded-xl border border-[#232834] bg-[#1A1E28] p-3.5 text-left transition hover:border-[#323949] disabled:opacity-50"
+                >
+                  <div>
+                    <p className="text-base font-bold text-[#F5F3EA]">Presión 9800 psi</p>
+                    <p className="text-sm text-[#9CA3AF]">Alerta Energía Roja</p>
+                  </div>
+                  <Gauge className="h-5 w-5 shrink-0 text-[#9CA3AF]" />
+                </button>
+              </div>
+            </aside>
+          )}
+
+          {/* ==================== COLUMNA DERECHA HSE: AUDITORÍA SOP Y BLOQUEOS LOTO ==================== */}
+          {showHseAuditPanel && (
+            <aside
+              className={`flex-col gap-3 overflow-y-auto rounded-2xl border border-[#232834] bg-[#13161D] p-4 lg:h-fit ${
+                activeTab === "hse" ? "flex flex-1" : "hidden lg:flex"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-[#232834] pb-3">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="h-5 w-5 shrink-0 text-[#A3F700]" />
+                  <div>
+                    <h2 className="text-base font-bold text-[#F5F3EA]">
+                      Auditoría SOP y LOTO
+                    </h2>
+                    <p className="text-sm text-[#9CA3AF]">
+                      {currentHseChecked.length}/{HSE_LOTO_CHECKLIST.length} verificados
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                {HSE_LOTO_CHECKLIST.map((item) => {
+                  const checked = currentHseChecked.includes(item.id);
+                  return (
+                    <label
+                      key={item.id}
+                      className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 transition ${
+                        checked
+                          ? "border-[#A3F700]/45 bg-[#1A1E28]"
+                          : "border-[#232834] bg-[#0B0D11]"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleHseCheck(item.id)}
+                        className="mt-1 h-4 w-4 shrink-0 accent-[#A3F700]"
+                      />
+                      <span
+                        className={`text-sm leading-snug ${
+                          checked ? "font-semibold text-[#F5F3EA]" : "text-[#9CA3AF]"
+                        }`}
+                      >
+                        {item.label}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                disabled={sendingChat || currentHseChecked.length === 0}
+                onClick={() => void handleSubmitHseAudit()}
+                className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#A3F700] px-4 text-sm font-extrabold text-[#0B0D11] transition hover:bg-[#b5ff2e] disabled:opacity-40"
+              >
+                <ClipboardCheck className="h-4 w-4" />
+                Registrar Verificación
+              </button>
+            </aside>
+          )}
+        </main>
+      )}
+
+      {/* ==================== NAVEGACIÓN INFERIOR MÓVIL (14px LEGIBLE) ==================== */}
+      {inDetailView && (
+        <nav className="shrink-0 border-t border-[#232834] bg-[#0B0D11] lg:hidden">
+          <div className={`grid ${hasRightPanel ? "grid-cols-4" : "grid-cols-3"}`}>
+            <button
+              type="button"
+              onClick={() => setActiveTab("chat")}
+              className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
+                activeTab === "chat"
+                  ? "border-t-2 border-[#A3F700] text-[#A3F700]"
+                  : "text-[#9CA3AF]"
+              }`}
+            >
+              <MessageSquare className="h-5 w-5" />
+              <span>Chat</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("alertas")}
+              className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
+                activeTab === "alertas"
+                  ? "border-t-2 border-[#A3F700] text-[#A3F700]"
+                  : "text-[#9CA3AF]"
+              }`}
+            >
+              <AlertTriangle className="h-5 w-5" />
+              <span>Alertas ({totalAlerts})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("bitacora")}
+              className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
+                activeTab === "bitacora"
+                  ? "border-t-2 border-[#A3F700] text-[#A3F700]"
+                  : "text-[#9CA3AF]"
+              }`}
+            >
+              <ClipboardList className="h-5 w-5" />
+              <span>Bitácora</span>
+            </button>
+
+            {showIotPanel && (
+              <button
+                type="button"
+                onClick={() => setActiveTab("iot")}
+                className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
+                  activeTab === "iot"
+                    ? "border-t-2 border-[#A3F700] text-[#A3F700]"
+                    : "text-[#9CA3AF]"
+                }`}
+              >
+                <Cpu className="h-5 w-5" />
+                <span>IoT</span>
+              </button>
+            )}
+
+            {showHseAuditPanel && (
+              <button
+                type="button"
+                onClick={() => setActiveTab("hse")}
+                className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
+                  activeTab === "hse"
+                    ? "border-t-2 border-[#A3F700] text-[#A3F700]"
+                    : "text-[#9CA3AF]"
+                }`}
+              >
+                <ShieldCheck className="h-5 w-5" />
+                <span>LOTO</span>
+              </button>
+            )}
+          </div>
+        </nav>
+      )}
+
+      {/* ==================== MODAL MI PERFIL (TODOS LOS USUARIOS) ==================== */}
+      {showProfileModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setShowProfileModal(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-[#232834] bg-[#13161D] p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex items-center justify-between border-b border-[#232834] pb-3">
+              <div>
+                <h2 className="text-lg font-bold text-[#F5F3EA]">Mi Perfil</h2>
+                <p className="text-sm text-[#9CA3AF]">Actualizá tus datos y tu PIN personal</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowProfileModal(false)}
+                className="rounded-lg p-2 text-[#9CA3AF] hover:bg-[#1A1E28]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveProfile} className="space-y-4">
+              <div>
+                <label className="mb-1.5 block text-sm font-semibold text-[#9CA3AF]">
+                  Nombre y Apellido
+                </label>
+                <input
+                  type="text"
+                  value={profileNombre}
+                  onChange={(e) => setProfileNombre(e.target.value)}
+                  className="h-12 w-full rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="mb-1.5 block text-sm font-semibold text-[#9CA3AF]">
+                  Cargo / Función
+                </label>
+                <input
+                  type="text"
+                  value={profileCargo}
+                  onChange={(e) => setProfileCargo(e.target.value)}
+                  className="h-12 w-full rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
+                  required
+                />
+              </div>
+
+              <div className="border-t border-[#232834] pt-3">
+                <p className="mb-2 text-sm font-semibold text-[#9CA3AF]">
+                  Cambiar PIN (opcional)
+                </p>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="mb-1 block text-sm text-[#9CA3AF]">PIN Actual</label>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={4}
+                      value={profilePinActual}
+                      onChange={(e) =>
+                        setProfilePinActual(e.target.value.replace(/\D/g, "").slice(0, 4))
+                      }
+                      placeholder="••••"
+                      className="h-12 w-full rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 font-mono text-base tracking-[0.35em] text-[#F5F3EA] outline-none focus:border-[#A3F700]"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-sm text-[#9CA3AF]">Nuevo PIN</label>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={4}
+                      value={profilePinNuevo}
+                      onChange={(e) =>
+                        setProfilePinNuevo(e.target.value.replace(/\D/g, "").slice(0, 4))
+                      }
+                      placeholder="••••"
+                      className="h-12 w-full rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 font-mono text-base tracking-[0.35em] text-[#F5F3EA] outline-none focus:border-[#A3F700]"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {profileError && (
+                <p className="rounded-xl border border-red-400/40 bg-red-500/15 px-3.5 py-2.5 text-sm text-red-200">
+                  {profileError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowProfileModal(false)}
+                  className="h-12 rounded-xl border border-[#232834] bg-[#0B0D11] px-4 text-base font-semibold text-[#9CA3AF]"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={busyAction !== null}
+                  className="h-12 rounded-xl bg-[#A3F700] px-5 text-base font-extrabold text-[#0B0D11] hover:bg-[#b5ff2e] disabled:opacity-50"
+                >
+                  {busyAction === "profile" ? "Guardando..." : "Guardar Perfil"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL GERENCIA: EDITAR POZO Y CUADRILLA ==================== */}
+      {editingPozo && isGerencia && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setEditingPozo(null)}
+        >
+          <div
+            className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-[#232834] bg-[#13161D] p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex items-center justify-between border-b border-[#232834] pb-3">
+              <div>
+                <h2 className="text-lg font-bold text-[#F5F3EA]">
+                  Editar Pozo y Cuadrilla
+                </h2>
+                <p className="text-sm text-[#9CA3AF]">
+                  Modificá código, set, etapa e integrantes en vivo
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingPozo(null)}
+                className="rounded-lg p-2 text-[#9CA3AF] hover:bg-[#1A1E28]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleEditPozoSubmit} className="space-y-4">
+              <div>
+                <label className="mb-1.5 block text-sm font-semibold text-[#9CA3AF]">
+                  Código del Pozo / Pad
+                </label>
+                <input
+                  type="text"
+                  value={editPozoCodigo}
+                  onChange={(e) => setEditPozoCodigo(e.target.value.toUpperCase())}
+                  className="h-12 w-full rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 font-mono text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="mb-1.5 block text-sm font-semibold text-[#9CA3AF]">
+                  Nombre / Yacimiento
+                </label>
+                <input
+                  type="text"
+                  value={editPozoNombre}
+                  onChange={(e) => setEditPozoNombre(e.target.value)}
+                  className="h-12 w-full rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
+                  required
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1.5 block text-sm font-semibold text-[#9CA3AF]">
+                    Set de Fractura
+                  </label>
+                  <input
+                    type="text"
+                    value={editPozoSet}
+                    onChange={(e) => setEditPozoSet(e.target.value.toUpperCase())}
+                    className="h-12 w-full rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 font-mono text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-sm font-semibold text-[#9CA3AF]">
+                    Etapa Actual
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={editPozoEtapa}
+                    onChange={(e) => setEditPozoEtapa(e.target.value)}
+                    className="h-12 w-full rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
+                    required
+                  />
+                </div>
+              </div>
+
+              {editingPozo.estado === "ACTIVO" && (
+                <div className="border-t border-[#232834] pt-3">
                   <label className="mb-2 block text-sm font-bold text-[#9CA3AF]">
-                    Personal Disponible
+                    Integrantes Asignados (Cuadrilla y HSE)
                   </label>
                   <div className="space-y-2">
                     {(adminOverview?.usuarios ?? []).map((u) => {
-                      const checked = assignUserIds.includes(u.id);
+                      const checked = editPozoIntegrantes.includes(u.id);
                       return (
                         <label
                           key={u.id}
-                          className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border p-3.5 transition ${
+                          className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border p-3 transition ${
                             checked
                               ? "border-[#A3F700] bg-[#1A1E28]"
-                              : "border-[#242936] bg-[#0B0D11]"
+                              : "border-[#232834] bg-[#0B0D11]"
                           }`}
                         >
                           <div className="flex items-center gap-3">
@@ -2473,7 +2861,7 @@ export default function HomePage() {
                               type="checkbox"
                               checked={checked}
                               onChange={() =>
-                                setAssignUserIds((prev) =>
+                                setEditPozoIntegrantes((prev) =>
                                   prev.includes(u.id)
                                     ? prev.filter((id) => id !== u.id)
                                     : [...prev, u.id]
@@ -2484,14 +2872,14 @@ export default function HomePage() {
                             <div>
                               <p className="text-base font-bold text-[#F5F3EA]">{u.nombre}</p>
                               <p className="text-sm text-[#9CA3AF]">
-                                {u.cargo} ·{" "}
+                                {u.cargo}
                                 {u.pozos_activos.length > 0
-                                  ? `Actual: ${u.pozos_activos.join(", ")}`
-                                  : "Sin pozo activo"}
+                                  ? ` · Actual: ${u.pozos_activos.join(", ")}`
+                                  : ""}
                               </p>
                             </div>
                           </div>
-                          <span className="rounded-md border border-[#323949] bg-[#222733] px-2.5 py-1 text-sm font-bold text-[#F5F3EA]">
+                          <span className="rounded-md border border-[#323949] bg-[#222733] px-2.5 py-0.5 text-sm font-bold text-[#F5F3EA]">
                             {u.rol}
                           </span>
                         </label>
@@ -2499,320 +2887,250 @@ export default function HomePage() {
                     })}
                   </div>
                 </div>
+              )}
 
-                <div className="flex justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowAssignModal(false)}
-                    className="h-12 rounded-xl border border-[#242936] bg-[#0B0D11] px-4 text-base font-semibold text-[#9CA3AF]"
-                  >
-                    Cancelar
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={busyAction !== null || assignUserIds.length === 0}
-                    className="h-12 rounded-xl bg-[#A3F700] px-5 text-base font-extrabold text-[#0B0D11] hover:bg-[#b5ff2e] disabled:opacity-50"
-                  >
-                    {busyAction === "assign" ? "Guardando..." : "Confirmar"}
-                  </button>
-                </div>
-              </form>
-            </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingPozo(null)}
+                  className="h-12 rounded-xl border border-[#232834] bg-[#0B0D11] px-4 text-base font-semibold text-[#9CA3AF]"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={busyAction !== null}
+                  className="h-12 rounded-xl bg-[#A3F700] px-5 text-base font-extrabold text-[#0B0D11] hover:bg-[#b5ff2e] disabled:opacity-50"
+                >
+                  {busyAction === "edit-pozo" ? "Guardando..." : "Guardar Cambios"}
+                </button>
+              </div>
+            </form>
           </div>
-        )}
+        </div>
+      )}
 
-        {/* ==================== MODAL GERENCIA: NUEVO POZO ACTIVO ==================== */}
-        {showNewPozoModal && isGerencia && (
+      {/* ==================== MODAL GERENCIA: ASIGNAR CUADRILLA Y HSE ==================== */}
+      {showAssignModal && isGerencia && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setShowAssignModal(false)}
+        >
           <div
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-            onClick={() => setShowNewPozoModal(false)}
+            className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-[#232834] bg-[#13161D] p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
           >
-            <div
-              className="w-full max-w-md rounded-2xl border border-[#242936] bg-[#14171F] p-6 shadow-2xl"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="mb-4 flex items-center justify-between border-b border-[#242936] pb-3">
-                <h2 className="text-lg font-bold text-[#F5F3EA]">Dar de Alta Pozo Activo</h2>
+            <div className="mb-4 flex items-center justify-between border-b border-[#232834] pb-3">
+              <div>
+                <h2 className="text-lg font-bold text-[#F5F3EA]">
+                  Asignar Cuadrilla y HSE
+                </h2>
+                <p className="text-sm text-[#9CA3AF]">
+                  Supervisores pasan a historial en su pozo anterior; HSE admite múltiples pozos
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAssignModal(false)}
+                className="rounded-lg p-2 text-[#9CA3AF] hover:bg-[#1A1E28]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAssignSubmit} className="space-y-4">
+              <div>
+                <label className="mb-1.5 block text-sm font-bold text-[#9CA3AF]">
+                  Pozo Activo Destino
+                </label>
+                <select
+                  value={assignPozoId ?? ""}
+                  onChange={(e) => {
+                    const nextId = Number(e.target.value);
+                    setAssignPozoId(nextId);
+                    const pozoObj = adminOverview?.pozos.find((p) => p.id === nextId);
+                    setAssignUserIds(pozoObj ? pozoObj.asignados.map((u) => u.id) : []);
+                  }}
+                  className="h-12 w-full rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
+                  required
+                >
+                  {(adminOverview?.pozos ?? [])
+                    .filter((p) => p.estado === "ACTIVO")
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.codigo} — {p.set_activo} (Etapa {p.etapa_actual})
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="mb-2 block text-sm font-bold text-[#9CA3AF]">
+                  Personal Disponible
+                </label>
+                <div className="space-y-2">
+                  {(adminOverview?.usuarios ?? []).map((u) => {
+                    const checked = assignUserIds.includes(u.id);
+                    return (
+                      <label
+                        key={u.id}
+                        className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border p-3.5 transition ${
+                          checked
+                            ? "border-[#A3F700] bg-[#1A1E28]"
+                            : "border-[#232834] bg-[#0B0D11]"
+                        }`}
+                      >
+                        <div className="flex items-center gap-3">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setAssignUserIds((prev) =>
+                                prev.includes(u.id)
+                                  ? prev.filter((id) => id !== u.id)
+                                  : [...prev, u.id]
+                              )
+                            }
+                            className="h-5 w-5 accent-[#A3F700]"
+                          />
+                          <div>
+                            <p className="text-base font-bold text-[#F5F3EA]">{u.nombre}</p>
+                            <p className="text-sm text-[#9CA3AF]">
+                              {u.cargo} ·{" "}
+                              {u.pozos_activos.length > 0
+                                ? `Actual: ${u.pozos_activos.join(", ")}`
+                                : "Sin pozo activo"}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="rounded-md border border-[#323949] bg-[#222733] px-2.5 py-1 text-sm font-bold text-[#F5F3EA]">
+                          {u.rol}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAssignModal(false)}
+                  className="h-12 rounded-xl border border-[#232834] bg-[#0B0D11] px-4 text-base font-semibold text-[#9CA3AF]"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={busyAction !== null || assignUserIds.length === 0}
+                  className="h-12 rounded-xl bg-[#A3F700] px-5 text-base font-extrabold text-[#0B0D11] hover:bg-[#b5ff2e] disabled:opacity-50"
+                >
+                  {busyAction === "assign" ? "Guardando..." : "Confirmar"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL GERENCIA: NUEVO POZO ACTIVO ==================== */}
+      {showNewPozoModal && isGerencia && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setShowNewPozoModal(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-[#232834] bg-[#13161D] p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex items-center justify-between border-b border-[#232834] pb-3">
+              <h2 className="text-lg font-bold text-[#F5F3EA]">Dar de Alta Pozo Activo</h2>
+              <button
+                type="button"
+                onClick={() => setShowNewPozoModal(false)}
+                className="rounded-lg p-2 text-[#9CA3AF] hover:bg-[#1A1E28]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreatePozoSubmit} className="space-y-4">
+              <div>
+                <label className="mb-1.5 block text-sm font-semibold text-[#9CA3AF]">
+                  Código del Pad / Pozo
+                </label>
+                <input
+                  type="text"
+                  value={newPozoCodigo}
+                  onChange={(e) => setNewPozoCodigo(e.target.value.toUpperCase())}
+                  placeholder="Ej. PAD-LA-AMARGACHICA-09"
+                  className="h-12 w-full rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 font-mono text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
+                  required
+                />
+              </div>
+              <div>
+                <label className="mb-1.5 block text-sm font-semibold text-[#9CA3AF]">
+                  Nombre / Yacimiento
+                </label>
+                <input
+                  type="text"
+                  value={newPozoNombre}
+                  onChange={(e) => setNewPozoNombre(e.target.value)}
+                  placeholder="Ej. La Amarga Chica — Pad 09"
+                  className="h-12 w-full rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
+                  required
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1.5 block text-sm font-semibold text-[#9CA3AF]">
+                    Set de Fractura
+                  </label>
+                  <input
+                    type="text"
+                    value={newPozoSet}
+                    onChange={(e) => setNewPozoSet(e.target.value.toUpperCase())}
+                    placeholder="SET-05"
+                    className="h-12 w-full rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 font-mono text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-sm font-semibold text-[#9CA3AF]">
+                    Etapa Inicial
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={newPozoEtapa}
+                    onChange={(e) => setNewPozoEtapa(e.target.value)}
+                    className="h-12 w-full rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setShowNewPozoModal(false)}
-                  className="rounded-lg p-2 text-[#9CA3AF] hover:bg-[#1A1E28]"
+                  className="h-12 rounded-xl border border-[#232834] bg-[#0B0D11] px-4 text-base font-semibold text-[#9CA3AF]"
                 >
-                  <X className="h-5 w-5" />
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={busyAction !== null}
+                  className="h-12 rounded-xl bg-[#A3F700] px-5 text-base font-extrabold text-[#0B0D11] hover:bg-[#b5ff2e] disabled:opacity-50"
+                >
+                  {busyAction === "create-pozo" ? "Creando..." : "Crear Pozo"}
                 </button>
               </div>
-
-              <form onSubmit={handleCreatePozoSubmit} className="space-y-4">
-                <div>
-                  <label className="mb-1.5 block text-sm font-semibold text-[#9CA3AF]">
-                    Código del Pad / Pozo
-                  </label>
-                  <input
-                    type="text"
-                    value={newPozoCodigo}
-                    onChange={(e) => setNewPozoCodigo(e.target.value.toUpperCase())}
-                    placeholder="Ej. PAD-LA-AMARGACHICA-09"
-                    className="h-12 w-full rounded-xl border border-[#242936] bg-[#0B0D11] px-3.5 font-mono text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
-                    required
-                  />
-                </div>
-                <div>
-                  <label className="mb-1.5 block text-sm font-semibold text-[#9CA3AF]">
-                    Nombre / Yacimiento
-                  </label>
-                  <input
-                    type="text"
-                    value={newPozoNombre}
-                    onChange={(e) => setNewPozoNombre(e.target.value)}
-                    placeholder="Ej. La Amarga Chica — Pad 09"
-                    className="h-12 w-full rounded-xl border border-[#242936] bg-[#0B0D11] px-3.5 text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
-                    required
-                  />
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="mb-1.5 block text-sm font-semibold text-[#9CA3AF]">
-                      Set de Fractura
-                    </label>
-                    <input
-                      type="text"
-                      value={newPozoSet}
-                      onChange={(e) => setNewPozoSet(e.target.value.toUpperCase())}
-                      placeholder="SET-05"
-                      className="h-12 w-full rounded-xl border border-[#242936] bg-[#0B0D11] px-3.5 font-mono text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
-                      required
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1.5 block text-sm font-semibold text-[#9CA3AF]">
-                      Etapa Inicial
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={200}
-                      value={newPozoEtapa}
-                      onChange={(e) => setNewPozoEtapa(e.target.value)}
-                      className="h-12 w-full rounded-xl border border-[#242936] bg-[#0B0D11] px-3.5 text-base text-[#F5F3EA] outline-none focus:border-[#A3F700]"
-                      required
-                    />
-                  </div>
-                </div>
-
-                <div className="flex justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowNewPozoModal(false)}
-                    className="h-12 rounded-xl border border-[#242936] bg-[#0B0D11] px-4 text-base font-semibold text-[#9CA3AF]"
-                  >
-                    Cancelar
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={busyAction !== null}
-                    className="h-12 rounded-xl bg-[#A3F700] px-5 text-base font-extrabold text-[#0B0D11] hover:bg-[#b5ff2e] disabled:opacity-50"
-                  >
-                    {busyAction === "create-pozo" ? "Creando..." : "Crear Pozo"}
-                  </button>
-                </div>
-              </form>
-            </div>
+            </form>
           </div>
-        )}
-      </div>
-
-      {/* ==================== VISTA IMPRIMIBLE PDF DEL PARTE ==================== */}
-      <article className="hidden bg-white text-gray-900 print:block">
-        <header className="border-b-2 border-[#0B0D11] pb-4">
-          <div className="flex items-start justify-between gap-4">
-            <div>
-              <BrandLogo
-                size="md"
-                variant="light"
-                subtitle="Pase de turno por pozo · Vaca Muerta Ops"
-              />
-              <h1 className="mt-3 text-xl font-bold text-[#0B0D11]">
-                {canViewNpt ? "Parte de Relevo Gerencial" : "Parte Operativo de Turno"}
-              </h1>
-              <p className="mt-0.5 text-sm text-gray-600">
-                {activePozo
-                  ? `Pozo: ${activePozo.codigo} (${activePozo.estado}) · Set: ${activePozo.set_activo} · Etapa: ${activePozo.etapa_actual}`
-                  : "Sin pozo seleccionado"}
-              </p>
-            </div>
-            <div className="text-right text-sm text-gray-600">
-              <p>
-                <span className="font-semibold text-gray-800">Emitido por:</span>{" "}
-                {auth.usuario.nombre} ({auth.usuario.cargo})
-              </p>
-              <p className="mt-0.5">
-                <span className="font-semibold text-gray-800">Fecha/Hora:</span>{" "}
-                {printedAt || new Date().toLocaleString("es-AR")}
-              </p>
-            </div>
-          </div>
-        </header>
-
-        <section className="mt-5">
-          <h2 className="mb-2 text-sm font-bold uppercase tracking-wider text-gray-500">
-            Resumen del Pozo
-          </h2>
-          <table className="w-full border-collapse border border-gray-300 text-sm">
-            <thead>
-              <tr className="bg-[#F5F3EA] text-left text-sm uppercase text-[#0B0D11]">
-                {canViewNpt && (
-                  <>
-                    <th className="border border-gray-300 px-3 py-2">NPT Acumulado</th>
-                    <th className="border border-gray-300 px-3 py-2">Impacto Estimado</th>
-                  </>
-                )}
-                <th className="border border-gray-300 px-3 py-2">
-                  Estado Operativo y Riesgo
-                </th>
-                <th className="border border-gray-300 px-3 py-2">Eventos</th>
-                <th className="border border-gray-300 px-3 py-2">Alertas</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                {canViewNpt && (
-                  <>
-                    <td className="border border-gray-300 px-3 py-2 font-bold text-gray-900">
-                      {nptMinutos} min
-                    </td>
-                    <td className="border border-gray-300 px-3 py-2 font-mono font-bold text-[#0B0D11]">
-                      USD {nptUsd.toLocaleString("es-AR")}
-                    </td>
-                  </>
-                )}
-                <td className="border border-gray-300 px-3 py-2 font-bold">
-                  <span
-                    className={`inline-block rounded px-2 py-0.5 text-sm ${
-                      riesgoGlobal === "ROJO"
-                        ? "bg-red-100 text-red-800"
-                        : riesgoGlobal === "AMARILLO"
-                        ? "bg-amber-100 text-amber-800"
-                        : "bg-[#A3F700]/35 text-[#0B0D11]"
-                    }`}
-                  >
-                    {riesgoMotivo}
-                  </span>
-                </td>
-                <td className="border border-gray-300 px-3 py-2">
-                  {chronologicalEventos.length}
-                </td>
-                <td className="border border-gray-300 px-3 py-2">{totalAlerts}</td>
-              </tr>
-            </tbody>
-          </table>
-        </section>
-
-        <section className="mt-6">
-          <h2 className="mb-2 text-sm font-bold uppercase tracking-wider text-gray-500">
-            Alertas ({totalAlerts})
-          </h2>
-          {totalAlerts === 0 ? (
-            <p className="rounded border border-gray-200 p-3 text-sm text-gray-600">
-              Sin alertas registradas en este pozo.
-            </p>
-          ) : (
-            <div className="space-y-2">
-              {(dashboard?.alertas ?? []).map((al) => (
-                <div
-                  key={al.id}
-                  className={`break-inside-avoid rounded border p-3 ${
-                    al.severidad === "ROJA"
-                      ? "border-red-300 bg-red-50"
-                      : "border-amber-300 bg-amber-50"
-                  }`}
-                >
-                  <div className="flex items-center justify-between text-sm font-bold">
-                    <span className="text-gray-900">
-                      [{al.eje}] {al.titulo}
-                    </span>
-                    <span
-                      className={
-                        al.severidad === "ROJA" ? "text-red-700" : "text-amber-800"
-                      }
-                    >
-                      {al.severidad} · {formatTime(al.created_at)}
-                    </span>
-                  </div>
-                  <p className="mt-1 text-sm leading-relaxed text-gray-700">
-                    {al.descripcion}
-                  </p>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        <section className="mt-6">
-          <h2 className="mb-2 text-sm font-bold uppercase tracking-wider text-gray-500">
-            Bitácora Cronológica y Evidencia Trazable
-          </h2>
-          {chronologicalEventos.length === 0 ? (
-            <p className="rounded border border-gray-200 p-3 text-sm text-gray-600">
-              Sin eventos registrados en este pozo.
-            </p>
-          ) : (
-            <div className="space-y-3">
-              {chronologicalEventos.map((ev, index) => (
-                <div
-                  key={ev.id}
-                  className="break-inside-avoid rounded border border-gray-300 p-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 pb-1.5 text-sm">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-gray-900">#{index + 1}</span>
-                      <span className="rounded bg-[#0B0D11] px-2 py-0.5 text-sm font-bold text-[#A3F700]">
-                        {ev.categoria}
-                      </span>
-                      <span className="font-semibold text-gray-800">{ev.operador}</span>
-                      <span className="text-gray-500">{formatTime(ev.created_at)}</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {canViewNpt && ev.npt_minutos > 0 && (
-                        <span className="rounded bg-amber-100 px-2 py-0.5 text-sm font-bold text-amber-800">
-                          NPT: {ev.npt_minutos} min
-                        </span>
-                      )}
-                      <span className="font-mono text-sm text-gray-600">
-                        SHA-256: {ev.hash_integridad}
-                      </span>
-                    </div>
-                  </div>
-                  <p className="mt-2 text-sm leading-relaxed text-gray-800">
-                    {ev.resumen_tecnico}
-                  </p>
-                  {ev.foto_url && (
-                    <div className="mt-2.5">
-                      <img
-                        src={resolveMediaUrl(ev.foto_url) || ""}
-                        alt={`Evidencia fotográfica evento ${ev.id}`}
-                        className="max-h-52 rounded border border-gray-300 object-contain"
-                      />
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        <footer className="mt-8 border-t border-gray-300 pt-3 text-sm text-gray-600">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span>
-              Che, Raúl · Pase de turno por pozo · Un turno termina. La operación continúa.
-            </span>
-            {reportSealHash && (
-              <span className="font-mono font-semibold text-[#0B0D11]">
-                Sello de Integridad (SHA-256): {reportSealHash}
-              </span>
-            )}
-          </div>
-        </footer>
-      </article>
-    </>
+        </div>
+      )}
+    </div>
   );
 }

@@ -3,6 +3,7 @@ interface BrandLogoProps {
   variant?: "dark" | "light";
   subtitle?: string;
   showWordmark?: boolean;
+  surfaceColor?: string;
 }
 
 export function BrandIsotype({
@@ -21,7 +22,7 @@ export function BrandIsotype({
       viewBox="0 0 64 64"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
-      className={className}
+      className={`${className} bg-transparent`}
       aria-hidden="true"
     >
       {withBadge && <rect width="64" height="64" rx="14" fill="#0B0D11" />}
@@ -77,6 +78,7 @@ export default function BrandLogo({
   variant = "dark",
   subtitle,
   showWordmark = true,
+  surfaceColor = "#0B0D11",
 }: BrandLogoProps) {
   const iconSize =
     size === "lg"
@@ -98,10 +100,11 @@ export default function BrandLogo({
   const isLight = variant === "light";
 
   return (
-    <div className="flex items-center gap-2.5">
+    <div className="flex items-center gap-2.5 bg-transparent">
       <BrandIsotype
         className={`${iconSize} shrink-0`}
         withBadge={isLight}
+        cutoutColor={surfaceColor}
       />
 
       {showWordmark && (

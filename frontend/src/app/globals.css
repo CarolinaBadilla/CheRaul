@@ -4,8 +4,8 @@
 
 :root {
   --brand-bg: #0B0D11;
-  --brand-surface: #14171F;
-  --brand-border: #242936;
+  --brand-surface: #13161D;
+  --brand-border: #232834;
   --brand-bubble-ai: #1A1E28;
   --brand-bubble-user: #222733;
   --brand-bubble-user-border: #323949;
@@ -38,25 +38,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #242936;
+  background: #232834;
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
   background: #374151;
-}
-
-@media print {
-  @page {
-    size: A4 portrait;
-    margin: 14mm;
-  }
-
-  html,
-  body {
-    background: #ffffff !important;
-    color: #0B0D11 !important;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
-  }
 }
