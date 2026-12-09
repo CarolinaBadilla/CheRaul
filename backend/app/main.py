@@ -29,6 +29,7 @@ from app.ai_service import (
     clean_plain_text,
     get_embedding,
     process_supervisor_input,
+    transcribe_audio,
 )
 from app.config import settings
 from app.database import AsyncSessionLocal, get_db, init_db
@@ -170,7 +171,7 @@ class ChatRequest(BaseModel):
     pozo_id: int | None = None
     operador: str | None = None
     rol: Literal["supervisor", "gerencia"] | None = None
-    modo: Literal["reporte", "consulta"] | None = None
+    modo: Literal["reporte", "consulta", "RELEVO", "REPORTE", "CONSULTA"] | None = None
     texto: str = ""
     audio_b64: str | None = None
     mime_type: str | None = None
@@ -945,11 +946,10 @@ async def upload_photo(
     return {"foto_url": foto_url}
 
 
-@app.post("/api/chat")
-async def chat(
+async def _process_chat_request(
     payload: ChatRequest,
-    user: Usuario = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    user: Usuario,
+    db: AsyncSession,
 ) -> dict:
     pozo, turno = await _resolve_pozo_and_turno(
         db, pozo_id=payload.pozo_id, turno_id=payload.turno_id
@@ -958,18 +958,42 @@ async def chat(
     if not payload.texto.strip() and not payload.audio_b64:
         raise HTTPException(status_code=400, detail="Debés enviar texto o audio.")
 
-    is_consulta = payload.modo == "consulta" or (
-        payload.modo is None and (payload.rol == "gerencia" or user.rol == "GERENCIA")
+    modo_norm = (payload.modo or "").strip().lower()
+    is_consulta = modo_norm in {"consulta", "relevo"} or (
+        not modo_norm and (payload.rol == "gerencia" or user.rol == "GERENCIA")
     )
 
-    if is_consulta:
-        await _check_well_access(db, user, pozo, require_write=False)
-        if not payload.texto.strip():
-            raise HTTPException(status_code=400, detail="Las consultas requieren texto.")
+    # Verificar acceso antes de consumir transcripción o LLM
+    await _check_well_access(db, user, pozo, require_write=not is_consulta)
+
+    # Transcripción estricta anti-silencio: si no hay voz clara, abortar con 400 antes del LLM
+    transcripcion: str | None = None
+    effective_text = payload.texto.strip()
+    if payload.audio_b64:
         try:
-            context = await _build_rag_context(db, pozo, turno, payload.texto)
+            transcripcion = await transcribe_audio(payload.audio_b64, payload.mime_type)
+        except (RuntimeError, httpx.HTTPError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail=f"Error al transcribir audio: {exc}") from exc
+
+        if not transcripcion or len(transcripcion.strip()) < 3:
+            raise HTTPException(
+                status_code=400,
+                detail="No se detectó voz clara en el audio",
+            )
+
+        effective_text = (
+            f"{effective_text} {transcripcion}".strip()
+            if effective_text
+            else transcripcion.strip()
+        )
+
+    if is_consulta:
+        if not effective_text:
+            raise HTTPException(status_code=400, detail="Las consultas requieren texto o voz clara.")
+        try:
+            context = await _build_rag_context(db, pozo, turno, effective_text)
             answer = await answer_management_query(
-                question=payload.texto,
+                question=effective_text,
                 context=context,
                 user_rol=user.rol,
                 user_nombre=user.nombre,
@@ -980,6 +1004,7 @@ async def chat(
             "rol": user.rol.lower(),
             "modo": "consulta",
             "estado_flujo": "respuesta",
+            "transcripcion": transcripcion,
             "respuesta_chat": answer,
             "draft_event": None,
             "pendiente_confirmacion": None,
@@ -988,14 +1013,12 @@ async def chat(
         }
 
     # Modo reporte operativo en 2 pasos: NO persiste en DB hasta confirmación humana
-    await _check_well_access(db, user, pozo, require_write=True)
-
     try:
-        context = await _build_rag_context(db, pozo, turno, payload.texto)
+        context = await _build_rag_context(db, pozo, turno, effective_text)
         ai_result = await process_supervisor_input(
-            text=payload.texto,
-            audio_b64=payload.audio_b64,
-            mime_type=payload.mime_type,
+            text=effective_text,
+            audio_b64=None,
+            mime_type=None,
             context=context,
             draft_event=payload.draft_event,
             operador_nombre=user.nombre,
@@ -1029,6 +1052,7 @@ async def chat(
             "rol": "supervisor",
             "modo": "reporte",
             "estado_flujo": "repregunta",
+            "transcripcion": transcripcion,
             "respuesta_chat": ai_result["respuesta_chat"],
             "draft_event": {**structured_payload, "ya_repregunto": True},
             "pendiente_confirmacion": None,
@@ -1040,12 +1064,33 @@ async def chat(
         "rol": "supervisor",
         "modo": "reporte",
         "estado_flujo": "pendiente_confirmacion",
+        "transcripcion": transcripcion,
         "respuesta_chat": ai_result["respuesta_chat"],
         "draft_event": None,
         "pendiente_confirmacion": structured_payload,
         "evento": None,
         "alerta": None,
     }
+
+
+@app.post("/api/chat")
+async def chat(
+    payload: ChatRequest,
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    return await _process_chat_request(payload, user, db)
+
+
+@app.post("/api/chat/audio")
+async def chat_audio(
+    payload: ChatRequest,
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    if not payload.audio_b64:
+        raise HTTPException(status_code=400, detail="No se detectó voz clara en el audio")
+    return await _process_chat_request(payload, user, db)
 
 
 @app.post("/api/eventos/confirmar")
@@ -2093,7 +2138,7 @@ async def synthesize_speech(
         )
 
     tts_model = os.getenv("TTS_MODEL", "").strip() or settings.TTS_MODEL
-    tts_voice = os.getenv("TTS_VOICE", "").strip() or settings.TTS_VOICE
+    tts_voice = os.getenv("TTS_VOICE", "").strip() or settings.TTS_VOICE or "Charon"
     tts_url = f"{settings.OPENROUTER_BASE_URL}/audio/speech"
 
     try:
@@ -2109,7 +2154,7 @@ async def synthesize_speech(
                 json={
                     "model": tts_model,
                     "input": texto_limpio,
-                    "voice": tts_voice,
+                    "voice": tts_voice or "Charon",
                     "response_format": "mp3",
                 },
             )

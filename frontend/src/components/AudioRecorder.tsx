@@ -5,8 +5,14 @@ import { Mic, Square, Loader2 } from "lucide-react";
 
 interface AudioRecorderProps {
   onAudioReady: (b64: string, mimeType: string) => void;
+  onAudioRejected?: (reason: string) => void;
   disabled?: boolean;
 }
+
+const MIN_DURATION_MS = 1500;
+const MIN_BLOB_BYTES = 3000;
+const SHORT_AUDIO_NOTICE =
+  "Audio muy corto o sin voz, mantené presionado para hablar.";
 
 const PREFERRED_MIME_TYPES = [
   "audio/webm;codecs=opus",
@@ -29,6 +35,7 @@ function detectSupportedMimeType(): string {
 
 export default function AudioRecorder({
   onAudioReady,
+  onAudioRejected,
   disabled = false,
 }: AudioRecorderProps) {
   const [isRecording, setIsRecording] = useState(false);
@@ -40,6 +47,7 @@ export default function AudioRecorder({
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const recordingStartMsRef = useRef<number>(0);
 
   useEffect(() => {
     return () => {
@@ -93,15 +101,28 @@ export default function AudioRecorder({
       };
 
       recorder.onstop = () => {
+        const durationMs = Date.now() - recordingStartMsRef.current;
         setIsRecording(false);
         stopTracks();
 
-        if (chunksRef.current.length === 0) return;
-
-        setIsProcessing(true);
         const resolvedMime =
           recorder.mimeType || mimeType || chunksRef.current[0]?.type || "audio/mp4";
         const blob = new Blob(chunksRef.current, { type: resolvedMime });
+
+        if (
+          chunksRef.current.length === 0 ||
+          durationMs < MIN_DURATION_MS ||
+          blob.size < MIN_BLOB_BYTES
+        ) {
+          if (onAudioRejected) {
+            onAudioRejected(SHORT_AUDIO_NOTICE);
+          } else {
+            setError(SHORT_AUDIO_NOTICE);
+          }
+          return;
+        }
+
+        setIsProcessing(true);
 
         const reader = new FileReader();
         reader.onloadend = () => {
@@ -114,11 +135,17 @@ export default function AudioRecorder({
         };
         reader.onerror = () => {
           setIsProcessing(false);
-          setError("No se pudo procesar el audio grabado.");
+          const msg = "No se pudo procesar el audio grabado.";
+          if (onAudioRejected) {
+            onAudioRejected(msg);
+          } else {
+            setError(msg);
+          }
         };
         reader.readAsDataURL(blob);
       };
 
+      recordingStartMsRef.current = Date.now();
       recorder.start(250);
       setSeconds(0);
       setIsRecording(true);
@@ -127,7 +154,12 @@ export default function AudioRecorder({
       }, 1000);
     } catch {
       stopTracks();
-      setError("Permiso de micrófono denegado o no disponible.");
+      const msg = "Permiso de micrófono denegado o no disponible.";
+      if (onAudioRejected) {
+        onAudioRejected(msg);
+      } else {
+        setError(msg);
+      }
     }
   };
 

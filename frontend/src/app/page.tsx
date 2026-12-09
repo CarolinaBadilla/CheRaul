@@ -364,10 +364,11 @@ export default function HomePage() {
   const [sendingChat, setSendingChat] = useState(false);
   const [queueVersion, setQueueVersion] = useState(0);
 
-  // Text-to-Speech ("Voz de Raúl")
+  // Text-to-Speech ("Voz de Raúl") & avisos de audio
   const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [loadingTtsMessageId, setLoadingTtsMessageId] = useState<string | null>(null);
+  const [audioNotice, setAudioNotice] = useState<string | null>(null);
 
   // Modal Mi Perfil (todos los usuarios)
   const [showProfileModal, setShowProfileModal] = useState(false);
@@ -400,6 +401,18 @@ export default function HomePage() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const ttsRequestIdRef = useRef(0);
+  const audioNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showAudioNotice = useCallback((msg: string) => {
+    setAudioNotice(msg);
+    if (audioNoticeTimerRef.current) {
+      clearTimeout(audioNoticeTimerRef.current);
+    }
+    audioNoticeTimerRef.current = setTimeout(() => {
+      setAudioNotice(null);
+      audioNoticeTimerRef.current = null;
+    }, 5000);
+  }, []);
 
   const authHeaders = useCallback(
     (token: string) => ({
@@ -430,6 +443,9 @@ export default function HomePage() {
   useEffect(() => {
     return () => {
       stopPlayback();
+      if (audioNoticeTimerRef.current) {
+        clearTimeout(audioNoticeTimerRef.current);
+      }
     };
   }, [stopPlayback]);
 
@@ -447,13 +463,51 @@ export default function HomePage() {
         const utterance = new SpeechSynthesisUtterance(text);
         utterance.lang = "es-AR";
         utterance.rate = 1.0;
+        utterance.pitch = 0.92;
+
+        const normalizeName = (value: string) =>
+          value
+            .normalize("NFD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .toLowerCase();
+
+        const maleKeywords = [
+          "tomas",
+          "alvaro",
+          "pablo",
+          "jorge",
+          "diego",
+          "raul",
+          "male",
+          "hombre",
+        ];
+        const preferredLangs = ["es-ar", "es-es", "es-mx", "es-419"];
 
         const voices = window.speechSynthesis.getVoices();
+        const spanishVoices = voices.filter((v) => {
+          const lang = v.lang.toLowerCase();
+          return preferredLangs.includes(lang) || lang.startsWith("es");
+        });
+
+        const maleSpanishVoices = spanishVoices.filter((v) => {
+          const norm = normalizeName(v.name);
+          return maleKeywords.some((kw) => norm.includes(kw));
+        });
+
+        const pickByLocalePriority = (list: SpeechSynthesisVoice[]) => {
+          for (const locale of preferredLangs) {
+            const match = list.find((v) => v.lang.toLowerCase() === locale);
+            if (match) return match;
+          }
+          return list[0];
+        };
+
         const preferred =
-          voices.find((v) => v.lang.toLowerCase() === "es-ar") ||
-          voices.find((v) => v.lang.toLowerCase().startsWith("es"));
+          pickByLocalePriority(maleSpanishVoices) ||
+          pickByLocalePriority(spanishVoices);
         if (preferred) {
           utterance.voice = preferred;
+          utterance.lang = preferred.lang || "es-AR";
         }
 
         utterance.onend = () => {
@@ -1094,22 +1148,29 @@ export default function HomePage() {
       ? "consulta"
       : overrideMode ?? chatMode;
 
-    if (effectiveMode === "consulta" && !trimmed) {
+    if (effectiveMode === "consulta" && !trimmed && !audioB64) {
       return;
     }
 
+    setAudioNotice(null);
     const sentViaMic = Boolean(audioB64);
-    if (sentViaMic) {
+    if (sentViaMic && effectiveMode === "reporte") {
       setVoiceEnabled(true);
     }
-    const shouldAutoSpeak = sentViaMic || voiceEnabled;
+    const shouldAutoSpeak =
+      effectiveMode === "consulta" ? voiceEnabled : sentViaMic || voiceEnabled;
 
     const attachedPhoto = effectiveMode === "reporte" ? pendingPhotoUrl : null;
+    const userMsgId = `user-${Date.now()}`;
     const userMsg: ChatMessage = {
-      id: `user-${Date.now()}`,
+      id: userMsgId,
       sender: "user",
       author: auth.usuario.nombre,
-      text: trimmed || "🎙️ Reporte de voz enviado",
+      text:
+        trimmed ||
+        (effectiveMode === "consulta"
+          ? "🎙️ Consulta de voz enviada"
+          : "🎙️ Reporte de voz enviado"),
       fotoUrl: attachedPhoto,
       timestamp: new Date().toISOString(),
     };
@@ -1159,7 +1220,15 @@ export default function HomePage() {
 
     setSendingChat(true);
     try {
-      const resp = await fetch(`${API_URL}/api/chat`, {
+      const endpoint = sentViaMic ? `${API_URL}/api/chat/audio` : `${API_URL}/api/chat`;
+      const apiModo =
+        effectiveMode === "consulta"
+          ? sentViaMic
+            ? "RELEVO"
+            : "consulta"
+          : "reporte";
+
+      const resp = await fetch(endpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1168,10 +1237,10 @@ export default function HomePage() {
         body: JSON.stringify({
           pozo_id: activePozo.id,
           turno_id: activePozo.turno_id,
-          modo: effectiveMode,
+          modo: apiModo,
           texto: trimmed,
-          audio_b64: effectiveMode === "reporte" ? audioB64 : null,
-          mime_type: effectiveMode === "reporte" ? mimeType : null,
+          audio_b64: audioB64,
+          mime_type: mimeType,
           foto_url: attachedPhoto,
           draft_event: effectiveMode === "reporte" ? draftEvent : null,
         }),
@@ -1182,6 +1251,12 @@ export default function HomePage() {
           throw new Error("server_error");
         }
         const err = await resp.json().catch(() => ({ detail: "Acción no permitida." }));
+        if (sentViaMic && resp.status === 400) {
+          // Audio vacío o sin voz clara: quitar burbuja optimista y mostrar aviso discreto sin crear tarjetas
+          setMessages((prev) => prev.filter((m) => m.id !== userMsgId));
+          showAudioNotice(cleanDisplayText(err.detail || "No se detectó voz clara en el audio"));
+          return;
+        }
         setMessages((prev) => [
           ...prev,
           {
@@ -1196,6 +1271,15 @@ export default function HomePage() {
       }
 
       const data = await resp.json();
+
+      if (sentViaMic && typeof data.transcripcion === "string" && data.transcripcion.trim()) {
+        const transcribedText = cleanDisplayText(data.transcripcion);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === userMsgId ? { ...m, text: `🎙️ ${transcribedText}` } : m
+          )
+        );
+      }
 
       const aiMsgId = `ai-${Date.now()}`;
       const aiText = cleanDisplayText(data.respuesta_chat || "");
@@ -1522,7 +1606,7 @@ export default function HomePage() {
 
   if (!hydrated) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#0B0D11] text-base text-[#9CA3AF]">
+      <div className="flex h-[100dvh] max-h-[100dvh] flex-col items-center justify-center overflow-hidden bg-[#0B0D11] text-base text-[#9CA3AF]">
         Cargando Che, Raúl...
       </div>
     );
@@ -1531,7 +1615,7 @@ export default function HomePage() {
   // ==================== LOGIN LIMPIO POR DNI O LEGAJO + PIN ====================
   if (!auth) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-[#0B0D11] p-5">
+      <main className="flex h-[100dvh] max-h-[100dvh] flex-col items-center justify-center overflow-y-auto bg-[#0B0D11] p-5">
         <div className="w-full max-w-md rounded-3xl border border-[#232834] bg-[#13161D] p-7 shadow-2xl shadow-black/60 sm:p-8">
           <div className="mb-7 flex flex-col items-center text-center">
             <BrandLogo size="lg" surfaceColor="#13161D" />
@@ -1677,7 +1761,7 @@ export default function HomePage() {
   ).length;
 
   return (
-    <div className="flex h-[100dvh] flex-col overflow-hidden bg-[#0B0D11] text-base text-[#F5F3EA] lg:h-auto lg:min-h-screen lg:overflow-visible">
+    <div className="flex h-[100dvh] max-h-[100dvh] flex-col overflow-hidden bg-[#0B0D11] text-base text-[#F5F3EA]">
       {/* ==================== HEADER FIJO (sticky top-0 z-40) ==================== */}
       <header className="sticky top-0 z-40 shrink-0 border-b border-[#232834] bg-[#0B0D11]/95 backdrop-blur-md">
         <div className="mx-auto max-w-[1440px] px-3 py-2.5 md:px-5 md:py-3">
@@ -2319,7 +2403,7 @@ export default function HomePage() {
       ) : (
         /* ==================== VISTA DETALLE DE POZO ==================== */
         <main
-          className={`mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 flex-col gap-4 overflow-hidden p-2.5 md:p-5 lg:grid lg:overflow-visible ${
+          className={`mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 flex-col gap-3 overflow-hidden px-2.5 py-2 md:gap-4 md:p-5 lg:grid lg:overflow-hidden ${
             hasRightPanel
               ? "lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_270px]"
               : "lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]"
@@ -2327,7 +2411,7 @@ export default function HomePage() {
         >
           {/* ==================== TAB 1: CHAT CHE, RAÚL ==================== */}
           <section
-            className={`min-h-0 flex-1 flex-col rounded-2xl border border-[#232834] bg-[#13161D] lg:h-[calc(100vh-11.5rem)] ${
+            className={`min-h-0 flex-1 flex-col rounded-2xl border border-[#232834] bg-[#13161D] lg:h-full ${
               activeTab === "chat" ? "flex" : "hidden lg:flex"
             }`}
           >
@@ -2722,6 +2806,21 @@ export default function HomePage() {
               </div>
             )}
 
+            {/* Aviso discreto de audio corto o sin voz */}
+            {audioNotice && (
+              <div className="flex shrink-0 items-center justify-between gap-2 border-t border-amber-400/25 bg-amber-500/10 px-3.5 py-2 text-sm text-amber-200">
+                <span>{audioNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setAudioNotice(null)}
+                  aria-label="Cerrar aviso de audio"
+                  className="shrink-0 p-1 text-amber-200/80 hover:text-amber-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            )}
+
             {/* Barra de entrada sin recortes */}
             <form
               onSubmit={handleChatSubmit}
@@ -2761,14 +2860,14 @@ export default function HomePage() {
                   isClosedWell
                     ? "Consultá el historial..."
                     : isGerencia || chatMode === "consulta"
-                    ? "Preguntá sobre el turno..."
-                    : "Escribí una novedad..."
+                    ? "Preguntá o dictá sobre el turno..."
+                    : "Escribí o dictá una novedad..."
                 }
                 disabled={sendingChat}
                 className="h-12 min-h-[48px] min-w-0 flex-1 rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 text-base text-[#F5F3EA] placeholder-[#9CA3AF] outline-none transition focus:border-[#A3F700]"
               />
 
-              {(inputText.trim() || isReadOnlyWell || chatMode === "consulta") && (
+              {(inputText.trim() || isClosedWell) && (
                 <button
                   type="submit"
                   disabled={sendingChat || !inputText.trim()}
@@ -2779,11 +2878,17 @@ export default function HomePage() {
                 </button>
               )}
 
-              {!isReadOnlyWell && chatMode === "reporte" && !inputText.trim() && (
+              {!isClosedWell && !inputText.trim() && (
                 <AudioRecorder
                   disabled={sendingChat}
+                  onAudioRejected={showAudioNotice}
                   onAudioReady={(b64, mimeType) =>
-                    void sendChatPayload("", b64, mimeType, "reporte")
+                    void sendChatPayload(
+                      "",
+                      b64,
+                      mimeType,
+                      isReadOnlyWell ? "consulta" : chatMode
+                    )
                   }
                 />
               )}
@@ -2792,7 +2897,7 @@ export default function HomePage() {
 
           {/* ==================== TAB 2 & 3 (ALERTAS + BITÁCORA) ==================== */}
           <div
-            className={`min-h-0 flex-1 flex-col gap-4 overflow-y-auto lg:flex lg:h-[calc(100vh-11.5rem)] lg:pr-1 ${
+            className={`min-h-0 flex-1 flex-col gap-4 overflow-y-auto lg:flex lg:h-full lg:pr-1 ${
               activeTab === "alertas" || activeTab === "bitacora"
                 ? "flex"
                 : "hidden lg:flex"
@@ -3084,7 +3189,7 @@ export default function HomePage() {
 
       {/* ==================== NAVEGACIÓN INFERIOR MÓVIL (14px LEGIBLE) ==================== */}
       {inDetailView && (
-        <nav className="shrink-0 border-t border-[#232834] bg-[#0B0D11] lg:hidden">
+        <nav className="sticky bottom-0 z-30 shrink-0 border-t border-[#232834] bg-[#0B0D11] pb-[env(safe-area-inset-bottom)] lg:hidden">
           <div className={`grid ${hasRightPanel ? "grid-cols-4" : "grid-cols-3"}`}>
             <button
               type="button"

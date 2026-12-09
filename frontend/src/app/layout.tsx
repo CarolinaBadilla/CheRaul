@@ -21,7 +21,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="es" className="dark">
-      <body className="min-h-screen bg-[#0B0D11] text-base text-[#F5F3EA] selection:bg-[#A3F700]/30 selection:text-[#A3F700]">
+      <body className="flex h-[100dvh] max-h-[100dvh] flex-col overflow-hidden bg-[#0B0D11] text-base text-[#F5F3EA] selection:bg-[#A3F700]/30 selection:text-[#A3F700]">
         {children}
       </body>
     </html>

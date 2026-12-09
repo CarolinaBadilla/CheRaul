@@ -215,6 +215,95 @@ async def get_embedding(text: str) -> list[float]:
         return data["data"][0]["embedding"]
 
 
+_SILENCE_PLACEHOLDERS = {
+    "",
+    "silencio",
+    "[silencio]",
+    "(silencio)",
+    "ruido",
+    "[ruido]",
+    "(ruido)",
+    "ruido ambiente",
+    "estatica",
+    "estática",
+    "sin audio",
+    "sin voz",
+    "no hay audio",
+    "no hay voz",
+    "no se escucha",
+    "audio vacio",
+    "audio vacío",
+    "inaudible",
+    "[inaudible]",
+    "(inaudible)",
+    "...",
+}
+
+
+async def transcribe_audio(audio_b64: str, mime_type: str | None) -> str:
+    """Transcribe únicamente voz humana claramente audible en español argentino, sin contexto del pozo."""
+    if not audio_b64 or not audio_b64.strip():
+        return ""
+
+    system_prompt = (
+        "Sos un transcriptor literal y estricto de audio en español argentino.\n"
+        "REGLAS OBLIGATORIAS:\n"
+        "1. Transcribí ÚNICAMENTE palabras humanas claramente audibles en el audio.\n"
+        "2. NO uses ningún contexto previo, NO inventes reportes técnicos, NO supongas equipos ni completes frases.\n"
+        "3. Si el audio contiene solo silencio, estática, viento, golpes, respiración o ruido ambiente sin habla humana clara, "
+        "devolvé EXACTAMENTE una cadena vacía \"\".\n"
+        "4. Devolvé EXCLUSIVAMENTE un objeto JSON válido con la clave exacta: {\"transcripcion\": string}."
+    )
+
+    user_content: list[dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": (
+                "Transcribí literalmente lo que dice la voz humana en este audio. "
+                "Si no hay palabras humanas claras, devolvé {\"transcripcion\": \"\"}."
+            ),
+        },
+        {
+            "type": "input_audio",
+            "input_audio": {
+                "data": _strip_data_uri(audio_b64),
+                "format": _extract_audio_format(mime_type),
+            },
+        },
+    ]
+
+    async with httpx.AsyncClient(base_url=OPENROUTER_BASE_URL, timeout=45.0) as client:
+        resp = await client.post(
+            "/chat/completions",
+            headers=_get_headers(),
+            json={
+                "model": CHAT_MODEL,
+                "response_format": {"type": "json_object"},
+                "temperature": 0.0,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+            },
+        )
+        resp.raise_for_status()
+        raw_content = str(resp.json()["choices"][0]["message"]["content"] or "").strip()
+
+    try:
+        parsed = _parse_json_response(raw_content)
+        transcript = str(parsed.get("transcripcion", "") or "").strip()
+    except (ValueError, KeyError, TypeError):
+        transcript = raw_content.strip().strip('"').strip("'")
+
+    transcript = clean_plain_text(transcript)
+    normalized_check = re.sub(r"[\s.,!¡?¿\-_]+", " ", transcript.lower()).strip()
+    if normalized_check in _SILENCE_PLACEHOLDERS:
+        return ""
+    if len(re.sub(r"[^a-zA-ZáéíóúÁÉÍÓÚñÑ0-9]+", "", transcript)) < 3:
+        return ""
+    return transcript
+
+
 async def process_supervisor_input(
     text: str,
     audio_b64: str | None,
