@@ -51,6 +51,8 @@ from app.security import (
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 logger = logging.getLogger(__name__)
+# Estado de borrador activo en memoria por (usuario_id, pozo_id) con contador estricto intentos_aclaracion
+_DRAFT_EVENTS_STORE: dict[tuple[int, int], dict] = {}
 NPT_USD_PER_MIN = 85
 ART_TZ = timezone(timedelta(hours=-3))
 HSE_WARNING_KEYWORDS = ("suspensión", "suspension", "viento", "58 km/h", "barro")
@@ -1022,6 +1024,41 @@ async def _process_chat_request(
         }
 
     # Modo reporte operativo en 2 pasos: NO persiste en DB hasta confirmación humana
+    draft_key = (user.id, pozo.id)
+    if "draft_event" in payload.model_fields_set:
+        if payload.draft_event is None:
+            _DRAFT_EVENTS_STORE.pop(draft_key, None)
+            active_draft = None
+        else:
+            stored_draft = _DRAFT_EVENTS_STORE.get(draft_key)
+            active_draft = dict(payload.draft_event)
+            client_attempts = 0
+            try:
+                client_attempts = max(0, int(active_draft.get("intentos_aclaracion", 0)))
+            except (TypeError, ValueError):
+                client_attempts = 0
+            if active_draft.get("ya_repregunto") and client_attempts < 1:
+                client_attempts = 1
+            stored_attempts = 0
+            if isinstance(stored_draft, dict):
+                try:
+                    stored_attempts = max(0, int(stored_draft.get("intentos_aclaracion", 0)))
+                except (TypeError, ValueError):
+                    stored_attempts = 0
+            active_draft["intentos_aclaracion"] = max(client_attempts, stored_attempts)
+    else:
+        active_draft = _DRAFT_EVENTS_STORE.get(draft_key)
+
+    intentos_aclaracion = 0
+    if isinstance(active_draft, dict):
+        try:
+            intentos_aclaracion = max(0, int(active_draft.get("intentos_aclaracion", 0)))
+        except (TypeError, ValueError):
+            intentos_aclaracion = 0
+        if active_draft.get("ya_repregunto") and intentos_aclaracion < 1:
+            intentos_aclaracion = 1
+        active_draft["intentos_aclaracion"] = intentos_aclaracion
+
     try:
         context = await _build_rag_context(db, pozo, turno, effective_text)
         ai_result = await process_supervisor_input(
@@ -1029,7 +1066,7 @@ async def _process_chat_request(
             audio_b64=None,
             mime_type=None,
             context=context,
-            draft_event=payload.draft_event,
+            draft_event=active_draft,
             operador_nombre=user.nombre,
         )
     except HTTPException:
@@ -1038,8 +1075,8 @@ async def _process_chat_request(
         raise HTTPException(status_code=502, detail=f"Error al procesar con IA: {exc}") from exc
 
     attached_photo = payload.foto_url or (
-        payload.draft_event.get("foto_url")
-        if payload.draft_event and not ai_result.get("nuevo_tema")
+        active_draft.get("foto_url")
+        if isinstance(active_draft, dict) and not ai_result.get("nuevo_tema")
         else None
     )
 
@@ -1059,19 +1096,29 @@ async def _process_chat_request(
     respuesta_limpia = limpiarTextoPlano(ai_result["respuesta_chat"])
     transcripcion_limpia = limpiarTextoPlano(transcripcion) if transcripcion else None
 
-    if ai_result["necesita_aclaracion"]:
+    # Turno 2 (intentos_aclaracion >= 1): PROHIBIDO volver a repreguntar por código
+    necesita_aclaracion = False if intentos_aclaracion >= 1 else bool(ai_result["necesita_aclaracion"])
+
+    if necesita_aclaracion:
+        next_draft = {
+            **structured_payload,
+            "intentos_aclaracion": intentos_aclaracion + 1,
+            "ya_repregunto": True,
+        }
+        _DRAFT_EVENTS_STORE[draft_key] = next_draft
         return {
             "rol": "supervisor",
             "modo": "reporte",
             "estado_flujo": "repregunta",
             "transcripcion": transcripcion_limpia,
             "respuesta_chat": respuesta_limpia,
-            "draft_event": {**structured_payload, "ya_repregunto": True},
+            "draft_event": next_draft,
             "pendiente_confirmacion": None,
             "evento": None,
             "alerta": None,
         }
 
+    _DRAFT_EVENTS_STORE.pop(draft_key, None)
     return {
         "rol": "supervisor",
         "modo": "reporte",
@@ -1115,6 +1162,7 @@ async def confirmar_evento(
         db, pozo_id=payload.pozo_id, turno_id=payload.turno_id
     )
     await _check_well_access(db, user, pozo, require_write=True)
+    _DRAFT_EVENTS_STORE.pop((user.id, pozo.id), None)
 
     resumen_clean = clean_plain_text(payload.resumen_tecnico)
     equipo_clean = clean_plain_text(payload.equipo) or "Por confirmar"
@@ -1690,6 +1738,7 @@ async def seed_demo(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     legajo_actual = user.legajo
+    _DRAFT_EVENTS_STORE.clear()
     summary = await _seed_demo_data(db)
 
     # Recuperar usuario re-sembrado con el mismo legajo para refrescar su vista

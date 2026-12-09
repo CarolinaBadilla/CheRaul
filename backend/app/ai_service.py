@@ -313,6 +313,42 @@ async def transcribe_audio(audio_b64: str, mime_type: str | None) -> str:
     return transcript
 
 
+_UNCERTAIN_VALUES = {
+    "",
+    "por confirmar",
+    "a confirmar",
+    "a definir",
+    "no sabemos",
+    "no se",
+    "no sé",
+    "no se sabe",
+    "desconocido",
+    "sin confirmar",
+    "sin especificar",
+    "sin dato",
+    "pendiente",
+    "n/a",
+    "ninguno",
+}
+
+
+def _is_uncertain_value(value: str | None) -> bool:
+    norm = re.sub(r"[\s.,!¡?¿\-_]+", " ", (value or "").strip().lower()).strip()
+    return norm in _UNCERTAIN_VALUES
+
+
+def _extract_intentos_aclaracion(draft_event: dict[str, Any] | None) -> int:
+    if not isinstance(draft_event, dict):
+        return 0
+    try:
+        attempts = max(0, int(draft_event.get("intentos_aclaracion", 0)))
+    except (TypeError, ValueError):
+        attempts = 0
+    if draft_event.get("ya_repregunto") and attempts < 1:
+        attempts = 1
+    return attempts
+
+
 async def process_supervisor_input(
     text: str,
     audio_b64: str | None,
@@ -323,27 +359,32 @@ async def process_supervisor_input(
 ) -> dict[str, Any]:
     clean_text = sanitize_pii(text or "").strip()
     clean_context = sanitize_pii(context or "").strip()
-    ya_repregunto = bool(draft_event and draft_event.get("ya_repregunto"))
+    intentos_aclaracion = _extract_intentos_aclaracion(draft_event)
+    limite_repreguntas_alcanzado = intentos_aclaracion >= 1
 
     draft_block = ""
     if draft_event:
         draft_block = (
             "\nBORRADOR DE EVENTO EN CURSO (mismo hilo):\n"
             f"{json.dumps(draft_event, ensure_ascii=False)}\n"
-            "Si el nuevo mensaje responde o completa este borrador, unificá todo en el MISMO evento "
-            "(`nuevo_tema: false`) y si el operador indica que desconoce algún dato completalo con 'Por confirmar'. "
-            "Solo marcá `nuevo_tema: true` si el operador cambió por completo a otro hecho o equipo distinto.\n"
+            "Unificá los datos del borrador inicial con este nuevo mensaje en el MISMO evento "
+            "(`nuevo_tema: false`). Conservá el `equipo` ya informado en el borrador si el operador no lo corrigió. "
+            "Si el operador responde 'por confirmar', 'no sabemos', 'a definir' o no menciona algún dato faltante, "
+            "completá ese campo automáticamente con 'Por confirmar'.\n"
         )
 
     repregunta_rule = (
-        "YA SE REALIZÓ UNA REPREGUNTA EN ESTE HILO: está PROHIBIDO volver a repreguntar. "
-        "Devolvé `necesita_aclaracion: false`, completá cualquier dato faltante como 'Por confirmar' "
-        "y presentá el resumen listo para confirmación humana."
-        if ya_repregunto
+        "TURNO 2 (intentos_aclaracion >= 1): ESTÁ TERMINANTEMENTE PROHIBIDO hacer otra pregunta. "
+        "Devolvé obligatoriamente `necesita_aclaracion: false` y `nuevo_tema: false`. "
+        "Unificá mensaje 1 + mensaje 2, completá cualquier dato faltante o incierto ('por confirmar', 'no sabemos', 'a definir') "
+        "como 'Por confirmar', y escribí `respuesta_chat` SIN signos de pregunta confirmando que el resumen está listo para guardar."
+        if limite_repreguntas_alcanzado
         else (
-            "Si faltan datos clave (qué equipo específico, si quedó detenido o si el tema queda ABIERTO/CERRADO), "
-            "podés hacer UNA ÚNICA pregunta breve (`necesita_aclaracion: true`) pidiendo esos datos en 1 o 2 líneas. "
-            "Si el reporte ya trae equipo y estado claros, devolvé `necesita_aclaracion: false` directamente."
+            "TURNO 1 (intentos_aclaracion == 0): Si ya mencionó el nombre del equipo en el mensaje inicial "
+            "(ej. 'mezclador químico', 'bomba 4', 'grúa auxiliar'), usalo directamente como `equipo` SIN pedir código ni número de serie adicional. "
+            "Si falta algún dato clave (equipo, estado abierto/detenido o duración de parada) y el operador NO dijo 'por confirmar'/'no sabemos'/'a definir', "
+            "podés hacer UNA ÚNICA pregunta corta (`necesita_aclaracion: true`) en 1 o 2 líneas. "
+            "Si ya tiene equipo y estado claros (o indicó 'por confirmar'/'no sabemos'/'a definir'), devolvé `necesita_aclaracion: false` directamente."
         )
     )
 
@@ -360,15 +401,18 @@ async def process_supervisor_input(
         "5. Clasificación estricta: todo evento sobre grúas, izajes, indicadores de carga, bloqueos LOTO, viento "
         "o seguridad física va en categoria 'HSE' (NUNCA 'LOGISTICA').\n"
         "6. Si el mensaje aclara un evento previo del mismo turno, devolvé `npt_minutos: 0` para no duplicar tiempos.\n"
-        f"7. {repregunta_rule}\n"
+        "7. REGLAS DE EXTRACCIÓN: Si el usuario ya nombró un equipo (ej. 'mezclador químico', 'bomba 4', 'grúa auxiliar'), "
+        "usalo directo como `equipo` sin exigir código ni número de serie. Si responde 'por confirmar', 'no sabemos', 'a definir' "
+        "o deja un dato sin responder, completalo automáticamente con 'Por confirmar' sin volver a preguntar.\n"
+        f"8. {repregunta_rule}\n"
         "Devolvé EXCLUSIVAMENTE un objeto JSON válido con estas claves exactas:\n"
-        "- necesita_aclaracion (bool): true solo si falta información crítica y aún no se repreguntó.\n"
-        "- nuevo_tema (bool): true si el mensaje abre un hecho distinto al borrador en curso.\n"
-        "- respuesta_chat (string): texto plano breve (máximo 2-3 líneas, sin markdown **). Si `necesita_aclaracion` es true, "
-        "hacé una única pregunta directa por los datos faltantes. Si es false, confirmá brevemente los hechos registrados para que el operador los revise y confirme.\n"
-        "- equipo (string): equipo o sector involucrado (o 'Por confirmar').\n"
+        "- necesita_aclaracion (bool): true SOLO si intentos_aclaracion == 0 y falta información crítica.\n"
+        "- nuevo_tema (bool): false si existe un borrador activo.\n"
+        "- respuesta_chat (string): texto plano breve (máximo 2-3 líneas, sin markdown). Si `necesita_aclaracion` es true, "
+        "hacé una única pregunta directa por los datos faltantes. Si es false, confirmá brevemente los hechos registrados (sin hacer nuevas preguntas) para que el operador los revise y confirme.\n"
+        "- equipo (string): nombre del equipo o sector mencionado por el operador (ej. 'Mezclador químico', 'Bomba 4', 'Grúa auxiliar'), o 'Por confirmar'.\n"
         "- estado (string): 'ABIERTO' si queda pendiente para el relevo o equipo detenido/con desvío activo; 'CERRADO' si ya quedó resuelto.\n"
-        "- resumen_tecnico (string): relato objetivo, claro y sin asteriscos de los hechos reportados.\n"
+        "- resumen_tecnico (string): relato objetivo, claro y en texto plano de los hechos reportados (combinando mensaje 1 + mensaje 2 si hay borrador).\n"
         "- categoria (string): exactamente uno de 'ENERGIA', 'LOGISTICA' o 'HSE'.\n"
         "- npt_minutos (int): minutos de NPT (Tiempo No Productivo) detenido reportados (0 si no hubo parada o no se informó).\n"
         "- alerta (null o objeto): null si no corresponde, o "
@@ -417,11 +461,12 @@ async def process_supervisor_input(
 
     parsed = _parse_json_response(raw_content)
 
-    nuevo_tema = bool(parsed.get("nuevo_tema", False))
-    # Garantía dura en Python: nunca repreguntar más de 1 vez sobre el mismo evento
-    if ya_repregunto and not nuevo_tema:
+    # Garantía dura en Python: con intentos_aclaracion >= 1 queda PROHIBIDO repreguntar
+    if limite_repreguntas_alcanzado:
         necesita_aclaracion = False
+        nuevo_tema = False
     else:
+        nuevo_tema = bool(parsed.get("nuevo_tema", False))
         necesita_aclaracion = bool(parsed.get("necesita_aclaracion", False))
 
     categoria_raw = str(parsed.get("categoria", "ENERGIA")).upper()
@@ -432,11 +477,29 @@ async def process_supervisor_input(
     if estado not in VALID_EVENT_STATES:
         estado = "ABIERTO"
 
-    equipo = clean_plain_text(str(parsed.get("equipo", ""))) or "Por confirmar"
-    resumen_tecnico = clean_plain_text(
+    equipo_candidato = limpiarTextoPlano(str(parsed.get("equipo", "")))
+    draft_equipo = (
+        limpiarTextoPlano(str(draft_event.get("equipo", "")))
+        if isinstance(draft_event, dict)
+        else ""
+    )
+    if _is_uncertain_value(equipo_candidato):
+        equipo = draft_equipo if not _is_uncertain_value(draft_equipo) else "Por confirmar"
+    else:
+        equipo = equipo_candidato
+
+    resumen_tecnico = limpiarTextoPlano(
         str(parsed.get("resumen_tecnico", clean_text or "Evento operativo reportado por audio."))
     )
-    respuesta_chat = clean_plain_text(
+    if not resumen_tecnico or _is_uncertain_value(resumen_tecnico):
+        prev_resumen = (
+            limpiarTextoPlano(str(draft_event.get("resumen_tecnico", "")))
+            if isinstance(draft_event, dict)
+            else ""
+        )
+        resumen_tecnico = prev_resumen or clean_text or "Evento operativo reportado (datos por confirmar)."
+
+    respuesta_chat = limpiarTextoPlano(
         str(
             parsed.get(
                 "respuesta_chat",
@@ -444,11 +507,21 @@ async def process_supervisor_input(
             )
         )
     )
+    # Si ya cerramos la fase de repregunta, asegurarnos de que respuesta_chat no formule otra pregunta
+    if not necesita_aclaracion and ("?" in respuesta_chat or "¿" in respuesta_chat):
+        respuesta_chat = (
+            f"Anotado sobre {equipo}. Revisá el resumen y tocá Confirmar y Guardar para registrarlo en la bitácora."
+        )
 
     try:
         npt_minutos = max(0, int(parsed.get("npt_minutos", 0)))
     except (TypeError, ValueError):
         npt_minutos = 0
+    if npt_minutos == 0 and isinstance(draft_event, dict) and not nuevo_tema:
+        try:
+            npt_minutos = max(0, int(draft_event.get("npt_minutos", 0)))
+        except (TypeError, ValueError):
+            npt_minutos = 0
 
     alerta_raw = parsed.get("alerta")
     alerta: dict[str, str] | None = None
