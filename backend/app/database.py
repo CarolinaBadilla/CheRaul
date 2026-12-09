@@ -40,3 +40,15 @@ async def init_db() -> None:
                 "REFERENCES pozos(id) ON DELETE CASCADE;"
             )
         )
+        await conn.execute(
+            text("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS dni VARCHAR(32);")
+        )
+        await conn.execute(
+            text("ALTER TABLE eventos ADD COLUMN IF NOT EXISTS equipo VARCHAR(120);")
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE eventos ADD COLUMN IF NOT EXISTS estado VARCHAR(16) "
+                "NOT NULL DEFAULT 'CERRADO';"
+            )
+        )

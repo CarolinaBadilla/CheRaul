@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 from typing import Any
 
 import httpx
@@ -15,6 +16,140 @@ CHAT_MODEL = "google/gemini-2.5-flash-lite"
 
 VALID_CATEGORIES = {"ENERGIA", "LOGISTICA", "HSE"}
 VALID_SEVERITIES = {"AMARILLA", "ROJA"}
+VALID_EVENT_STATES = {"ABIERTO", "CERRADO"}
+
+WIND_THRESHOLD_KMH = 55.0
+PRESSURE_THRESHOLD_PSI = 9500.0
+
+HSE_FORCED_KEYWORDS = (
+    "grúa",
+    "grua",
+    "izaje",
+    "izajes",
+    "indicador de carga",
+    "celda de carga",
+    "loto",
+    "bloqueo",
+    "candado",
+    "viento",
+    "anemómetro",
+    "anemometro",
+    "ráfaga",
+    "rafaga",
+    "seguridad",
+    "zona roja",
+    "caída",
+    "caida",
+    "accidente",
+    "incidente",
+    "lesión",
+    "lesion",
+    "epp",
+    "barro",
+    "huella",
+)
+
+_WIND_KMH_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*km\s*/?\s*h", re.IGNORECASE)
+_WIND_WORD_RE = re.compile(
+    r"(?:viento|r[aá]fagas?|anem[oó]metro)[^\d]{0,25}(\d+(?:[.,]\d+)?)",
+    re.IGNORECASE,
+)
+_PRESSURE_PSI_RE = re.compile(r"(\d{1,2}\.?\d{3}(?:[.,]\d+)?)\s*psi", re.IGNORECASE)
+_PRESSURE_WORD_RE = re.compile(
+    r"(?:presi[oó]n|manifold|bombeo)[^\d]{0,25}(\d{1,2}\.?\d{3})",
+    re.IGNORECASE,
+)
+
+
+def clean_plain_text(value: str) -> str:
+    if not value:
+        return ""
+    cleaned = value.replace("**", "").replace("__", "")
+    cleaned = re.sub(r"\bNo Productividad Total\b", "NPT (Tiempo No Productivo)", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bSOPs\b", "reglas operativas de la empresa", cleaned)
+    cleaned = re.sub(r"\bSOP\b", "regla operativa de la empresa", cleaned)
+    return cleaned.strip()
+
+
+def _parse_number(raw: str) -> float | None:
+    try:
+        normalized = raw.strip()
+        # Si tiene formato de miles argentino como 9.800 o 10.500
+        if re.fullmatch(r"\d{1,2}\.\d{3}", normalized):
+            normalized = normalized.replace(".", "")
+        else:
+            normalized = normalized.replace(",", ".")
+        return float(normalized)
+    except ValueError:
+        return None
+
+
+def apply_deterministic_rules(
+    text: str,
+    resumen: str,
+    categoria: str,
+    alerta: dict[str, str] | None,
+) -> tuple[str, dict[str, str] | None]:
+    """Reglas deterministas duras en Python (umbrales y clasificación HSE obligatoria)."""
+    combined = f"{text or ''} {resumen or ''}"
+    combined_lower = combined.lower()
+
+    final_cat = categoria.upper() if categoria.upper() in VALID_CATEGORIES else "ENERGIA"
+    final_alerta = dict(alerta) if isinstance(alerta, dict) else None
+
+    # 1) Clasificación obligatoria en HSE para grúas, izajes, indicadores de carga, LOTO, viento y seguridad física
+    is_hse_forced = any(kw in combined_lower for kw in HSE_FORCED_KEYWORDS)
+    if is_hse_forced:
+        final_cat = "HSE"
+        if final_alerta and final_alerta.get("eje") == "LOGISTICA":
+            final_alerta["eje"] = "HSE"
+
+    # 2) Umbral duro de viento > 55 km/h -> Alerta ROJA en HSE
+    wind_values: list[float] = []
+    for regex in (_WIND_KMH_RE, _WIND_WORD_RE):
+        for match in regex.findall(combined):
+            val = _parse_number(match)
+            if val is not None and 5 <= val <= 250:
+                wind_values.append(val)
+
+    max_wind = max(wind_values) if wind_values else None
+    if max_wind is not None and max_wind > WIND_THRESHOLD_KMH:
+        final_cat = "HSE"
+        final_alerta = {
+            "eje": "HSE",
+            "severidad": "ROJA",
+            "titulo": "Viento supera umbral de 55 km/h",
+            "descripcion": (
+                f"Se registró viento de {max_wind:g} km/h, superando el umbral fijo de "
+                "55 km/h establecido en las reglas operativas de la empresa."
+            ),
+        }
+        return final_cat, final_alerta
+
+    # 3) Umbral duro de presión > 9500 psi -> Alerta ROJA en ENERGIA
+    pressure_values: list[float] = []
+    for regex in (_PRESSURE_PSI_RE, _PRESSURE_WORD_RE):
+        for match in regex.findall(combined):
+            val = _parse_number(match)
+            if val is not None and 1000 <= val <= 25000:
+                pressure_values.append(val)
+
+    max_pressure = max(pressure_values) if pressure_values else None
+    if max_pressure is not None and max_pressure > PRESSURE_THRESHOLD_PSI:
+        if not is_hse_forced:
+            final_cat = "ENERGIA"
+        final_alerta = {
+            "eje": "ENERGIA",
+            "severidad": "ROJA",
+            "titulo": "Presión supera umbral de 9500 psi",
+            "descripcion": (
+                f"Se registró presión de {max_pressure:g} psi, superando el umbral fijo de "
+                "9500 psi establecido en las reglas operativas de la empresa."
+            ),
+        }
+        return final_cat, final_alerta
+
+    return final_cat, final_alerta
 
 
 def _get_headers() -> dict[str, str]:
@@ -85,26 +220,60 @@ async def process_supervisor_input(
     audio_b64: str | None,
     mime_type: str | None,
     context: str,
+    draft_event: dict[str, Any] | None = None,
+    operador_nombre: str = "",
 ) -> dict[str, Any]:
     clean_text = sanitize_pii(text or "").strip()
     clean_context = sanitize_pii(context or "").strip()
+    ya_repregunto = bool(draft_event and draft_event.get("ya_repregunto"))
+
+    draft_block = ""
+    if draft_event:
+        draft_block = (
+            "\nBORRADOR DE EVENTO EN CURSO (mismo hilo):\n"
+            f"{json.dumps(draft_event, ensure_ascii=False)}\n"
+            "Si el nuevo mensaje responde o completa este borrador, unificá todo en el MISMO evento "
+            "(`nuevo_tema: false`) y si el operador indica que desconoce algún dato completalo con 'Por confirmar'. "
+            "Solo marcá `nuevo_tema: true` si el operador cambió por completo a otro hecho o equipo distinto.\n"
+        )
+
+    repregunta_rule = (
+        "YA SE REALIZÓ UNA REPREGUNTA EN ESTE HILO: está PROHIBIDO volver a repreguntar. "
+        "Devolvé `necesita_aclaracion: false`, completá cualquier dato faltante como 'Por confirmar' "
+        "y presentá el resumen listo para confirmación humana."
+        if ya_repregunto
+        else (
+            "Si faltan datos clave (qué equipo específico, si quedó detenido o si el tema queda ABIERTO/CERRADO), "
+            "podés hacer UNA ÚNICA pregunta breve (`necesita_aclaracion: true`) pidiendo esos datos en 1 o 2 líneas. "
+            "Si el reporte ya trae equipo y estado claros, devolvé `necesita_aclaracion: false` directamente."
+        )
+    )
 
     system_prompt = (
-        "Sos 'Che Raúl', copiloto operativo senior de campo en Vaca Muerta (fractura hidráulica). "
-        "Respondé en español argentino técnico y directo. "
-        "Vos sos Che Raúl; nunca te llames a vos mismo 'Che Raúl' al saludar, dirigite al usuario por su nombre o simplemente 'Che'."
-        "Analizá el reporte del supervisor (texto y/o audio) cruzándolo con el contexto del turno y los SOPs. "
-        "Si el mensaje actual es una confirmación o aclaración de un evento que ya fue reportado minutos antes, "
-        "devolvé `npt_minutos: 0` para no duplicar tiempos perdidos. "
-        "Nunca menciones hashes SHA-256 ni costos económicos/USD en `respuesta_chat` al supervisor de campo; "
-        "referite a los eventos por equipo, etapa u hora y registrá el estimado de `npt_minutos` internamente para gerencia. "
+        "Sos 'Che, Raúl', registrador y relator objetivo de novedades operativas en Vaca Muerta. "
+        "Vos sos Che, Raúl; nunca te llames a vos mismo 'Che Raúl' al saludar; hablá en español argentino directo de campo.\n"
+        "REGLAS CRÍTICAS DE SEGURIDAD (OBLIGATORIAS):\n"
+        "1. PROHIBIDO dar diagnósticos técnicos, órdenes operativas, consejos (ej. 'usar con cautela', 'revisar X'), "
+        "ni autorizaciones para seguir operando un equipo con fallas.\n"
+        "2. Actuás EXCLUSIVAMENTE como registrador y relator objetivo de los hechos cargados por el personal "
+        "y de las reglas operativas de la empresa.\n"
+        "3. NUNCA uses la sigla 'SOP' ni 'SOPs'; usá siempre 'reglas operativas de la empresa'.\n"
+        "4. NUNCA uses asteriscos markdown (**), ni menciones hashes SHA-256 ni costos en USD.\n"
+        "5. Clasificación estricta: todo evento sobre grúas, izajes, indicadores de carga, bloqueos LOTO, viento "
+        "o seguridad física va en categoria 'HSE' (NUNCA 'LOGISTICA').\n"
+        "6. Si el mensaje aclara un evento previo del mismo turno, devolvé `npt_minutos: 0` para no duplicar tiempos.\n"
+        f"7. {repregunta_rule}\n"
         "Devolvé EXCLUSIVAMENTE un objeto JSON válido con estas claves exactas:\n"
-        "- respuesta_chat (string): respuesta útil en español argentino técnico; si el reporte es incompleto o ambiguo, "
-        "repreguntá 1 o 2 datos críticos puntuales (ej. línea, presión, purga, stock o viento) y referenciá el SOP aplicable.\n"
-        "- resumen_tecnico (string): resumen formal, preciso y accionable para bitácora y gerencia.\n"
+        "- necesita_aclaracion (bool): true solo si falta información crítica y aún no se repreguntó.\n"
+        "- nuevo_tema (bool): true si el mensaje abre un hecho distinto al borrador en curso.\n"
+        "- respuesta_chat (string): texto plano breve (máximo 2-3 líneas, sin markdown **). Si `necesita_aclaracion` es true, "
+        "hacé una única pregunta directa por los datos faltantes. Si es false, confirmá brevemente los hechos registrados para que el operador los revise y confirme.\n"
+        "- equipo (string): equipo o sector involucrado (o 'Por confirmar').\n"
+        "- estado (string): 'ABIERTO' si queda pendiente para el relevo o equipo detenido/con desvío activo; 'CERRADO' si ya quedó resuelto.\n"
+        "- resumen_tecnico (string): relato objetivo, claro y sin asteriscos de los hechos reportados.\n"
         "- categoria (string): exactamente uno de 'ENERGIA', 'LOGISTICA' o 'HSE'.\n"
-        "- npt_minutos (int): minutos estimados de tiempo no productivo (NPT) perdido o en riesgo inmediato (0 si no hay).\n"
-        "- alerta (null o objeto): null si no hay desvío relevante, o "
+        "- npt_minutos (int): minutos de NPT (Tiempo No Productivo) detenido reportados (0 si no hubo parada o no se informó).\n"
+        "- alerta (null o objeto): null si no corresponde, o "
         "{'eje': 'ENERGIA'|'LOGISTICA'|'HSE', 'severidad': 'AMARILLA'|'ROJA', 'titulo': string, 'descripcion': string}."
     )
 
@@ -112,8 +281,10 @@ async def process_supervisor_input(
         {
             "type": "text",
             "text": (
-                f"CONTEXTO OPERATIVO Y SOPS:\n{clean_context}\n\n"
-                f"REPORTE DEL SUPERVISOR:\n{clean_text or '(Reporte enviado por audio adjunto)'}"
+                f"OPERADOR ACTUAL: {operador_nombre or 'Supervisor de turno'}\n"
+                f"CONTEXTO DEL POZO Y REGLAS OPERATIVAS DE LA EMPRESA:\n{clean_context}\n"
+                f"{draft_block}\n"
+                f"MENSAJE DEL OPERADOR:\n{clean_text or '(Reporte enviado por audio adjunto)'}"
             ),
         }
     ]
@@ -136,7 +307,7 @@ async def process_supervisor_input(
             json={
                 "model": CHAT_MODEL,
                 "response_format": {"type": "json_object"},
-                "temperature": 0.2,
+                "temperature": 0.1,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_content},
@@ -148,9 +319,33 @@ async def process_supervisor_input(
 
     parsed = _parse_json_response(raw_content)
 
-    categoria = str(parsed.get("categoria", "ENERGIA")).upper()
-    if categoria not in VALID_CATEGORIES:
-        categoria = "ENERGIA"
+    nuevo_tema = bool(parsed.get("nuevo_tema", False))
+    # Garantía dura en Python: nunca repreguntar más de 1 vez sobre el mismo evento
+    if ya_repregunto and not nuevo_tema:
+        necesita_aclaracion = False
+    else:
+        necesita_aclaracion = bool(parsed.get("necesita_aclaracion", False))
+
+    categoria_raw = str(parsed.get("categoria", "ENERGIA")).upper()
+    if categoria_raw not in VALID_CATEGORIES:
+        categoria_raw = "ENERGIA"
+
+    estado = str(parsed.get("estado", "ABIERTO")).upper()
+    if estado not in VALID_EVENT_STATES:
+        estado = "ABIERTO"
+
+    equipo = clean_plain_text(str(parsed.get("equipo", ""))) or "Por confirmar"
+    resumen_tecnico = clean_plain_text(
+        str(parsed.get("resumen_tecnico", clean_text or "Evento operativo reportado por audio."))
+    )
+    respuesta_chat = clean_plain_text(
+        str(
+            parsed.get(
+                "respuesta_chat",
+                "Revisá el resumen del evento y confirmá para guardarlo en bitácora.",
+            )
+        )
+    )
 
     try:
         npt_minutos = max(0, int(parsed.get("npt_minutos", 0)))
@@ -160,37 +355,77 @@ async def process_supervisor_input(
     alerta_raw = parsed.get("alerta")
     alerta: dict[str, str] | None = None
     if isinstance(alerta_raw, dict) and alerta_raw.get("titulo"):
-        eje = str(alerta_raw.get("eje", categoria)).upper()
+        eje = str(alerta_raw.get("eje", categoria_raw)).upper()
         if eje not in VALID_CATEGORIES:
-            eje = categoria
+            eje = categoria_raw
         severidad = str(alerta_raw.get("severidad", "AMARILLA")).upper()
         if severidad not in VALID_SEVERITIES:
             severidad = "AMARILLA"
         alerta = {
             "eje": eje,
             "severidad": severidad,
-            "titulo": str(alerta_raw["titulo"])[:200],
-            "descripcion": str(alerta_raw.get("descripcion", "")),
+            "titulo": clean_plain_text(str(alerta_raw["titulo"]))[:200],
+            "descripcion": clean_plain_text(str(alerta_raw.get("descripcion", ""))),
         }
 
+    # Unificar texto previo del borrador si sigue en el mismo hilo
+    merged_original = clean_text or "[Reporte por audio]"
+    if draft_event and not nuevo_tema and draft_event.get("mensaje_original"):
+        prev_msg = str(draft_event["mensaje_original"]).strip()
+        if prev_msg and prev_msg not in merged_original:
+            merged_original = f"{prev_msg} | Aclaración: {merged_original}"
+
+    categoria_final, alerta_final = apply_deterministic_rules(
+        text=merged_original,
+        resumen=resumen_tecnico,
+        categoria=categoria_raw,
+        alerta=alerta,
+    )
+
     return {
-        "respuesta_chat": str(parsed.get("respuesta_chat", "Recibido. Dejé registrada la novedad en bitácora.")),
-        "resumen_tecnico": str(parsed.get("resumen_tecnico", clean_text or "Evento operativo registrado por audio.")),
-        "categoria": categoria,
+        "necesita_aclaracion": necesita_aclaracion,
+        "nuevo_tema": nuevo_tema,
+        "respuesta_chat": respuesta_chat,
+        "equipo": equipo,
+        "estado": estado,
+        "resumen_tecnico": resumen_tecnico,
+        "mensaje_original": merged_original,
+        "categoria": categoria_final,
         "npt_minutos": npt_minutos,
-        "alerta": alerta,
+        "alerta": alerta_final,
     }
 
 
-async def answer_management_query(question: str, context: str) -> str:
+async def answer_management_query(
+    question: str,
+    context: str,
+    user_rol: str = "GERENCIA",
+    user_nombre: str = "",
+) -> str:
     clean_question = sanitize_pii(question).strip()
     clean_context = sanitize_pii(context).strip()
+    rol_norm = (user_rol or "GERENCIA").upper()
+
+    if rol_norm in {"SUPERVISOR", "HSE"}:
+        tone_block = (
+            f"Le hablás a {user_nombre or 'un compañero de guardia'} (rol {rol_norm}) en tono operativo de campo, "
+            "directo entre compañeros de turno. NUNCA le hables como a Gerencia ni menciones costos en USD ni montos financieros."
+        )
+    else:
+        tone_block = (
+            f"Le hablás a {user_nombre or 'Gerencia'} (rol GERENCIA) en tono ejecutivo y concreto, "
+            "incluyendo métricas de NPT (Tiempo No Productivo) e impacto en USD cuando corresponda."
+        )
 
     system_prompt = (
-        "Sos 'Che Raúl', copiloto de inteligencia operativa para gerencia y relevo de guardia en Vaca Muerta. "
-        "Respondé en español argentino técnico con foco ejecutivo: claro, estructurado, basado estrictamente "
-        "en los eventos del turno, alertas activas y SOPs provistos en el contexto. "
-        "Destacá impacto en NPT, riesgos HSE/logísticos y acciones recomendadas sin inventar datos."
+        "Sos 'Che, Raúl', relator objetivo de la bitácora operativa de Vaca Muerta.\n"
+        f"{tone_block}\n"
+        "REGLAS ESTRICTAS:\n"
+        "1. PROHIBIDO dar diagnósticos técnicos, órdenes operativas, consejos ('usar con cautela') ni autorizaciones para operar equipos.\n"
+        "2. Limitá tu respuesta a hechos registrados en el contexto y a las reglas operativas de la empresa. No inventes nada.\n"
+        "3. Respuesta CORTA Y DIRECTA: máximo 3 a 4 líneas o viñetas concretas, sin introducciones largas ni despedidas.\n"
+        "4. NUNCA uses asteriscos markdown (**) ni la sigla 'SOP'/'SOPs' (usá 'reglas operativas de la empresa').\n"
+        "5. Si mencionás NPT, referilo como 'NPT (Tiempo No Productivo)' (NUNCA 'No Productividad Total')."
     )
 
     async with httpx.AsyncClient(base_url=OPENROUTER_BASE_URL, timeout=45.0) as client:
@@ -199,15 +434,19 @@ async def answer_management_query(question: str, context: str) -> str:
             headers=_get_headers(),
             json={
                 "model": CHAT_MODEL,
-                "temperature": 0.2,
+                "temperature": 0.1,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {
                         "role": "user",
-                        "content": f"CONTEXTO DEL TURNO Y SOPS:\n{clean_context}\n\nCONSULTA DE GERENCIA:\n{clean_question}",
+                        "content": (
+                            f"BITÁCORA, ALERTAS Y REGLAS OPERATIVAS DEL POZO:\n{clean_context}\n\n"
+                            f"CONSULTA:\n{clean_question}"
+                        ),
                     },
                 ],
             },
         )
         resp.raise_for_status()
-        return str(resp.json()["choices"][0]["message"]["content"]).strip()
+        raw = str(resp.json()["choices"][0]["message"]["content"]).strip()
+        return clean_plain_text(raw)

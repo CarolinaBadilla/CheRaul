@@ -5,19 +5,16 @@ import { WifiOff, RefreshCw } from "lucide-react";
 
 export const OFFLINE_QUEUE_KEY = "cheraul_offline_queue";
 
-export interface QueuedChatPayload {
+export interface QueuedReportPayload {
   id: string;
   pozo_id: number;
   turno_id: number;
-  modo: "reporte" | "consulta";
   texto: string;
-  audio_b64: string | null;
-  mime_type: string | null;
   foto_url: string | null;
   queued_at: string;
 }
 
-export function getOfflineQueue(): QueuedChatPayload[] {
+export function getOfflineQueue(): QueuedReportPayload[] {
   if (typeof window === "undefined") return [];
   try {
     const raw = window.localStorage.getItem(OFFLINE_QUEUE_KEY);
@@ -29,7 +26,7 @@ export function getOfflineQueue(): QueuedChatPayload[] {
   }
 }
 
-export function saveOfflineQueue(items: QueuedChatPayload[]): void {
+export function saveOfflineQueue(items: QueuedReportPayload[]): void {
   if (typeof window === "undefined") return;
   try {
     window.localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(items));
@@ -39,10 +36,10 @@ export function saveOfflineQueue(items: QueuedChatPayload[]): void {
 }
 
 export function enqueueOfflineMessage(
-  payload: Omit<QueuedChatPayload, "id" | "queued_at">
-): QueuedChatPayload[] {
+  payload: Omit<QueuedReportPayload, "id" | "queued_at">
+): QueuedReportPayload[] {
   const current = getOfflineQueue();
-  const next: QueuedChatPayload[] = [
+  const next: QueuedReportPayload[] = [
     ...current,
     {
       ...payload,
@@ -89,13 +86,13 @@ export default function OfflineQueueBanner({
     syncingRef.current = true;
     setIsSyncing(true);
 
-    const remaining: QueuedChatPayload[] = [];
+    const remaining: QueuedReportPayload[] = [];
     let synced = 0;
 
     for (let i = 0; i < queue.length; i++) {
       const item = queue[i];
       try {
-        const resp = await fetch(`${apiUrl}/api/chat`, {
+        const resp = await fetch(`${apiUrl}/api/eventos/confirmar`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -104,11 +101,14 @@ export default function OfflineQueueBanner({
           body: JSON.stringify({
             pozo_id: item.pozo_id,
             turno_id: item.turno_id,
-            modo: item.modo,
-            texto: item.texto,
-            audio_b64: item.audio_b64,
-            mime_type: item.mime_type,
+            categoria: "ENERGIA",
+            equipo: "Por confirmar",
+            estado: "ABIERTO",
+            npt_minutos: 0,
+            resumen_tecnico: item.texto || "Reporte operativo cargado sin señal.",
+            mensaje_original: item.texto || "Reporte operativo cargado sin señal.",
             foto_url: item.foto_url,
+            alerta: null,
           }),
         });
 
@@ -170,7 +170,7 @@ export default function OfflineQueueBanner({
   }
 
   return (
-    <div className="border-b border-amber-400/35 bg-amber-500/15 px-4 py-2.5 text-amber-100">
+    <div className="shrink-0 border-b border-amber-400/35 bg-amber-500/15 px-4 py-2.5 text-amber-100">
       <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-3 text-sm">
         <div className="flex items-center gap-2 font-medium">
           <WifiOff className="h-4 w-4 shrink-0 text-amber-300" />

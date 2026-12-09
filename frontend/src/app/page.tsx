@@ -6,6 +6,7 @@ import {
   Archive,
   Building2,
   Camera,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -26,6 +27,7 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Trash2,
   UserCog,
   UserPlus,
   Users,
@@ -50,6 +52,7 @@ type ChatMode = "reporte" | "consulta";
 interface AuthUser {
   id: number;
   legajo: string;
+  dni?: string | null;
   nombre: string;
   cargo: string;
   rol: UserRole;
@@ -80,6 +83,8 @@ interface EventoData {
   turno_id: number;
   operador: string;
   usuario_rol: string;
+  equipo?: string | null;
+  estado?: "ABIERTO" | "CERRADO";
   mensaje_original: string;
   resumen_tecnico: string;
   categoria: AxisCategory;
@@ -99,6 +104,24 @@ interface AlertaData {
   created_at: string | null;
 }
 
+interface PendingConfirmationEvent {
+  pozo_id: number;
+  turno_id: number;
+  categoria: AxisCategory;
+  equipo: string;
+  estado: "ABIERTO" | "CERRADO";
+  npt_minutos: number;
+  resumen_tecnico: string;
+  mensaje_original: string;
+  foto_url: string | null;
+  alerta: {
+    eje: AxisCategory;
+    severidad: "AMARILLA" | "ROJA";
+    titulo: string;
+    descripcion: string;
+  } | null;
+}
+
 interface DashboardData {
   pozo: PozoOption;
   turno: {
@@ -111,6 +134,7 @@ interface DashboardData {
     created_at: string | null;
   };
   cuadrilla: AuthUser[];
+  pendientes_relevo?: EventoData[];
   ultimo_evento_relevo: EventoData | null;
   kpis: {
     npt_minutos: number;
@@ -171,14 +195,14 @@ const HSE_LOTO_CHECKLIST = [
 
 const RELEVO_CHIPS = [
   "¿Qué pasó en la última guardia?",
-  "¿Quedaron alertas abiertas?",
-  "¿Estado de bombas y arena?",
+  "¿Quedaron alertas o temas abiertos?",
+  "¿Estado de bombas, grúa y arena?",
 ];
 
 const GERENCIA_CHIPS = [
   "Resumen ejecutivo del pozo",
-  "Impacto acumulado de NPT",
-  "Cumplimiento de SOPs y riesgos",
+  "Impacto acumulado de NPT (Tiempo No Productivo)",
+  "Cumplimiento de reglas operativas y riesgos",
 ];
 
 const HISTORICO_CHIPS = [
@@ -186,6 +210,15 @@ const HISTORICO_CHIPS = [
   "Resumen de desvíos del pozo",
   "Alertas HSE registradas",
 ];
+
+function cleanDisplayText(raw: string): string {
+  return (raw || "")
+    .replace(/\*\*/g, "")
+    .replace(/__/g, "")
+    .replace(/\bNo Productividad Total\b/gi, "NPT (Tiempo No Productivo)")
+    .replace(/\bSOPs\b/g, "reglas operativas de la empresa")
+    .replace(/\bSOP\b/g, "regla operativa de la empresa");
+}
 
 function resolveMediaUrl(url: string | null | undefined): string | null {
   if (!url) return null;
@@ -261,7 +294,7 @@ function buildWellWelcome(user: AuthUser, pozo: PozoOption | null): ChatMessage 
       id: `welcome-${Date.now()}`,
       sender: "assistant",
       author: "Che, Raúl",
-      text: `Estás consultando el historial del pozo cerrado ${pozo.codigo}. Podés revisar la bitácora, consultar a Che, Raúl o descargar el Parte PDF.`,
+      text: `Estás consultando el historial del pozo cerrado ${pozo.codigo}. Podés revisar la bitácora, consultar eventos o descargar el Parte PDF.`,
       timestamp: new Date().toISOString(),
     };
   }
@@ -270,7 +303,7 @@ function buildWellWelcome(user: AuthUser, pozo: PozoOption | null): ChatMessage 
       id: `welcome-${Date.now()}`,
       sender: "assistant",
       author: "Che, Raúl",
-      text: `Vista ejecutiva en ${pozo.codigo} (${pozo.set_activo} · Etapa ${pozo.etapa_actual}). Consultame sobre NPT, alertas o SOPs.`,
+      text: `Vista ejecutiva en ${pozo.codigo} (${pozo.set_activo} · Etapa ${pozo.etapa_actual}). Consultame sobre NPT (Tiempo No Productivo), alertas o eventos del turno.`,
       timestamp: new Date().toISOString(),
     };
   }
@@ -278,7 +311,7 @@ function buildWellWelcome(user: AuthUser, pozo: PozoOption | null): ChatMessage 
     id: `welcome-${Date.now()}`,
     sender: "assistant",
     author: "Che, Raúl",
-    text: `Conectado a ${pozo.codigo} (${pozo.set_activo} · Etapa ${pozo.etapa_actual}). Reportá novedades por voz, texto o foto.`,
+    text: `Conectado a ${pozo.codigo} (${pozo.set_activo} · Etapa ${pozo.etapa_actual}). Cargá novedades por texto, voz o foto, o cambiá a Relevo para consultar la guardia.`,
     timestamp: new Date().toISOString(),
   };
 }
@@ -287,10 +320,9 @@ export default function HomePage() {
   const [hydrated, setHydrated] = useState(false);
   const [auth, setAuth] = useState<StoredAuth | null>(null);
 
-  // Login form state (Nombre + PIN únicamente)
-  const [nombreInput, setNombreInput] = useState("");
+  // Login form state (DNI o Legajo + PIN)
+  const [identificadorInput, setIdentificadorInput] = useState("");
   const [pinInput, setPinInput] = useState("");
-  const [operatorSuggestions, setOperatorSuggestions] = useState<string[]>([]);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginLoading, setLoginLoading] = useState(false);
 
@@ -304,6 +336,12 @@ export default function HomePage() {
   const [gerenciaTab, setGerenciaTab] = useState<"ACTIVOS" | "CERRADOS">("ACTIVOS");
   const [activeTab, setActiveTab] = useState<MobileTab>("chat");
   const [chatMode, setChatMode] = useState<ChatMode>("reporte");
+
+  // Flujo en 2 pasos (hilo activo + confirmación humana)
+  const [draftEvent, setDraftEvent] = useState<Record<string, unknown> | null>(null);
+  const [pendingConfirmation, setPendingConfirmation] =
+    useState<PendingConfirmationEvent | null>(null);
+  const [confirmingEvent, setConfirmingEvent] = useState(false);
 
   // HSE Audit checklist state per well
   const [hseChecksByWell, setHseChecksByWell] = useState<Record<number, string[]>>({});
@@ -446,17 +484,6 @@ export default function HomePage() {
   );
 
   useEffect(() => {
-    void fetch(`${API_URL}/api/auth/operators`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { operadores?: string[] } | null) => {
-        if (data?.operadores) {
-          setOperatorSuggestions(data.operadores);
-        }
-      })
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
     try {
       const saved = window.localStorage.getItem(AUTH_STORAGE_KEY);
       if (saved) {
@@ -483,7 +510,7 @@ export default function HomePage() {
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+  }, [messages, pendingConfirmation]);
 
   const activePozo: PozoOption | null =
     dashboard?.pozo ??
@@ -503,6 +530,8 @@ export default function HomePage() {
     setMobileMenuOpen(false);
     setSelectedPozoId(pozo.id);
     setPendingPhotoUrl(null);
+    setDraftEvent(null);
+    setPendingConfirmation(null);
     setInputText("");
     setAxisFilter("TODOS");
     setChatMode(pozo.solo_lectura ? "consulta" : "reporte");
@@ -526,10 +555,10 @@ export default function HomePage() {
   const handleLogin = async (e: FormEvent) => {
     e.preventDefault();
     setLoginError(null);
-    const cleanName = nombreInput.trim();
+    const cleanId = identificadorInput.trim();
     const cleanPin = pinInput.trim();
-    if (cleanName.length < 2 || cleanPin.length < 4) {
-      setLoginError("Ingresá tu nombre y PIN de 4 dígitos.");
+    if (cleanId.length < 2 || cleanPin.length < 4) {
+      setLoginError("Ingresá tu DNI o Legajo y tu PIN de 4 dígitos.");
       return;
     }
 
@@ -538,11 +567,11 @@ export default function HomePage() {
       const resp = await fetch(`${API_URL}/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ nombre: cleanName, pin: cleanPin }),
+        body: JSON.stringify({ identificador: cleanId, pin: cleanPin }),
       });
       if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ detail: "Nombre o PIN incorrecto." }));
-        setLoginError(err.detail || "Nombre o PIN incorrecto.");
+        const err = await resp.json().catch(() => ({ detail: "DNI, Legajo o PIN incorrecto." }));
+        setLoginError(err.detail || "DNI, Legajo o PIN incorrecto.");
         setLoginLoading(false);
         return;
       }
@@ -567,6 +596,8 @@ export default function HomePage() {
       setGerenciaView(data.usuario.rol === "GERENCIA" ? "panel" : "detalle");
       setChatMode(defaultWell?.solo_lectura ? "consulta" : "reporte");
       setActiveTab("chat");
+      setDraftEvent(null);
+      setPendingConfirmation(null);
       setMessages([buildWellWelcome(data.usuario, defaultWell)]);
       setStatusBanner(null);
 
@@ -590,6 +621,8 @@ export default function HomePage() {
     setAdminOverview(null);
     setSelectedPozoId(null);
     setMessages([]);
+    setDraftEvent(null);
+    setPendingConfirmation(null);
     setPendingPhotoUrl(null);
     setStatusBanner(null);
     setWellDropdownOpen(false);
@@ -691,6 +724,8 @@ export default function HomePage() {
       setAuth(updated);
       setSelectedPozoId(defaultWell?.id ?? null);
       setPendingPhotoUrl(null);
+      setDraftEvent(null);
+      setPendingConfirmation(null);
       setInputText("");
       setChatMode(defaultWell?.solo_lectura ? "consulta" : "reporte");
 
@@ -707,7 +742,7 @@ export default function HomePage() {
           id: `seed-${Date.now()}`,
           sender: "system",
           author: "Inicio de Turno",
-          text: `Turno reiniciado con ${result.pozos_cargados} pozos y ${result.sops_cargados} procedimientos SOP.`,
+          text: `Turno reiniciado con ${result.pozos_cargados} pozos y reglas operativas cargadas.`,
           timestamp: new Date().toISOString(),
         },
       ]);
@@ -718,7 +753,6 @@ export default function HomePage() {
     }
   };
 
-  // Descarga directa de archivo PDF real desde el backend
   const handleDownloadPdf = async (targetPozo?: { id: number; codigo: string }) => {
     if (!auth) return;
     const well = targetPozo ?? activePozo;
@@ -780,6 +814,89 @@ export default function HomePage() {
     }
   };
 
+  const handleConfirmPendingEvent = async () => {
+    if (!auth || !pendingConfirmation) return;
+    setConfirmingEvent(true);
+    setStatusBanner(null);
+    try {
+      const resp = await fetch(`${API_URL}/api/eventos/confirmar`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(auth.token),
+        },
+        body: JSON.stringify(pendingConfirmation),
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({ detail: "No se pudo guardar el evento." }));
+        throw new Error(err.detail || "No se pudo guardar el evento.");
+      }
+      const data = await resp.json();
+      setPendingConfirmation(null);
+      setDraftEvent(null);
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `saved-${Date.now()}`,
+          sender: "system",
+          author: "Bitácora",
+          text: `Evento confirmado y guardado en ${data.evento.categoria} (${data.evento.estado}).`,
+          timestamp: new Date().toISOString(),
+        },
+      ]);
+
+      await fetchDashboard(auth.token, pendingConfirmation.pozo_id);
+      if (isGerencia) {
+        await fetchAdminOverview(auth.token);
+      }
+      setStatusBanner("Registro confirmado y guardado en la Bitácora.");
+    } catch (err) {
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        enqueueOfflineMessage({
+          pozo_id: pendingConfirmation.pozo_id,
+          turno_id: pendingConfirmation.turno_id,
+          texto: pendingConfirmation.resumen_tecnico,
+          foto_url: pendingConfirmation.foto_url,
+        });
+        setQueueVersion((v) => v + 1);
+        setPendingConfirmation(null);
+        setDraftEvent(null);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `queued-confirm-${Date.now()}`,
+            sender: "system",
+            author: "Cola Local",
+            text: "Sin señal. El evento confirmado quedó en cola local para guardarse automáticamente.",
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+      } else {
+        setStatusBanner(
+          err instanceof Error ? err.message : "Error al confirmar y guardar el evento."
+        );
+      }
+    } finally {
+      setConfirmingEvent(false);
+    }
+  };
+
+  const handleDiscardPendingEvent = () => {
+    setPendingConfirmation(null);
+    setDraftEvent(null);
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `discard-${Date.now()}`,
+        sender: "system",
+        author: "Registro descartado",
+        text: "El borrador fue descartado y no se guardó en la Bitácora.",
+        timestamp: new Date().toISOString(),
+      },
+    ]);
+  };
+
   const sendChatPayload = async (
     textValue: string,
     audioB64: string | null = null,
@@ -811,19 +928,32 @@ export default function HomePage() {
     setMessages((prev) => [...prev, userMsg]);
     setInputText("");
     setPendingPhotoUrl(null);
+    if (effectiveMode === "reporte") {
+      setPendingConfirmation(null);
+    }
 
-    const requestBody = {
-      pozo_id: activePozo.id,
-      turno_id: activePozo.turno_id,
-      modo: effectiveMode,
-      texto: trimmed,
-      audio_b64: effectiveMode === "reporte" ? audioB64 : null,
-      mime_type: effectiveMode === "reporte" ? mimeType : null,
-      foto_url: attachedPhoto,
-    };
-
+    // Separación estricta: consultas de Relevo NUNCA van a la cola offline
     if (typeof navigator !== "undefined" && !navigator.onLine) {
-      enqueueOfflineMessage(requestBody);
+      if (effectiveMode === "consulta") {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `offline-query-${Date.now()}`,
+            sender: "assistant",
+            author: "Che, Raúl",
+            text: "No pude responder por falta de conexión, probá de nuevo",
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+        return;
+      }
+
+      enqueueOfflineMessage({
+        pozo_id: activePozo.id,
+        turno_id: activePozo.turno_id,
+        texto: trimmed || "Reporte de voz sin señal",
+        foto_url: attachedPhoto,
+      });
       setQueueVersion((v) => v + 1);
       setMessages((prev) => [
         ...prev,
@@ -831,7 +961,7 @@ export default function HomePage() {
           id: `queued-${Date.now()}`,
           sender: "system",
           author: "Cola Local",
-          text: "Sin señal. El reporte quedó guardado en cola local para enviarse al volver la conexión.",
+          text: "Sin señal. El reporte operativo quedó en cola local y se enviará al recuperar conexión.",
           timestamp: new Date().toISOString(),
         },
       ]);
@@ -846,7 +976,16 @@ export default function HomePage() {
           "Content-Type": "application/json",
           ...authHeaders(auth.token),
         },
-        body: JSON.stringify(requestBody),
+        body: JSON.stringify({
+          pozo_id: activePozo.id,
+          turno_id: activePozo.turno_id,
+          modo: effectiveMode,
+          texto: trimmed,
+          audio_b64: effectiveMode === "reporte" ? audioB64 : null,
+          mime_type: effectiveMode === "reporte" ? mimeType : null,
+          foto_url: attachedPhoto,
+          draft_event: effectiveMode === "reporte" ? draftEvent : null,
+        }),
       });
 
       if (!resp.ok) {
@@ -860,7 +999,7 @@ export default function HomePage() {
             id: `err-${Date.now()}`,
             sender: "system",
             author: "Sistema",
-            text: err.detail || "No se pudo procesar el mensaje.",
+            text: cleanDisplayText(err.detail || "No se pudo procesar el mensaje."),
             timestamp: new Date().toISOString(),
           },
         ]);
@@ -868,36 +1007,58 @@ export default function HomePage() {
       }
 
       const data = await resp.json();
+
       setMessages((prev) => [
         ...prev,
         {
           id: `ai-${Date.now()}`,
           sender: "assistant",
           author: "Che, Raúl",
-          text: data.respuesta_chat,
-          categoria: data.categoria,
-          nptMinutos: data.npt_minutos,
+          text: cleanDisplayText(data.respuesta_chat || ""),
           timestamp: new Date().toISOString(),
         },
       ]);
 
-      await fetchDashboard(auth.token, activePozo.id);
-      if (isGerencia) {
-        await fetchAdminOverview(auth.token);
+      if (effectiveMode === "reporte") {
+        if (data.estado_flujo === "repregunta" && data.draft_event) {
+          setDraftEvent(data.draft_event);
+          setPendingConfirmation(null);
+        } else if (data.estado_flujo === "pendiente_confirmacion" && data.pendiente_confirmacion) {
+          setDraftEvent(null);
+          setPendingConfirmation(data.pendiente_confirmacion);
+        }
       }
     } catch {
-      enqueueOfflineMessage(requestBody);
-      setQueueVersion((v) => v + 1);
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `queued-${Date.now()}`,
-          sender: "system",
-          author: "Cola Local",
-          text: "Sin conexión. Guardamos el reporte localmente para sincronizarlo automáticamente.",
-          timestamp: new Date().toISOString(),
-        },
-      ]);
+      if (effectiveMode === "consulta") {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `err-query-${Date.now()}`,
+            sender: "assistant",
+            author: "Che, Raúl",
+            text: "No pude responder por falta de conexión, probá de nuevo",
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+      } else {
+        enqueueOfflineMessage({
+          pozo_id: activePozo.id,
+          turno_id: activePozo.turno_id,
+          texto: trimmed || "Reporte de voz sin señal",
+          foto_url: attachedPhoto,
+        });
+        setQueueVersion((v) => v + 1);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `queued-${Date.now()}`,
+            sender: "system",
+            author: "Cola Local",
+            text: "Sin conexión. Guardamos el reporte operativo en cola local para sincronizarlo automáticamente.",
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+      }
     } finally {
       setSendingChat(false);
     }
@@ -940,7 +1101,7 @@ export default function HomePage() {
       await fetchDashboard(auth.token, activePozo.id);
       setStatusBanner(
         result.alerta_generada
-          ? `Alerta IoT disparada: ${result.alerta.titulo}`
+          ? `Alerta IoT: ${cleanDisplayText(result.alerta.titulo)}`
           : `Telemetría enviada (${valor} ${unidad}).`
       );
     } catch (err) {
@@ -950,7 +1111,7 @@ export default function HomePage() {
     }
   };
 
-  // ==================== ACCIONES HSE (AUDITORÍA SOP & LOTO) ====================
+  // ==================== ACCIONES HSE (AUDITORÍA REGLAS Y LOTO) ====================
 
   const currentHseChecked = activePozo ? hseChecksByWell[activePozo.id] ?? [] : [];
 
@@ -971,10 +1132,11 @@ export default function HomePage() {
       currentHseChecked.includes(i.id)
     ).map((i) => i.label);
     const pendingCount = HSE_LOTO_CHECKLIST.length - checkedLabels.length;
-    const summaryText = `Auditoría HSE y bloqueos LOTO en ${activePozo.codigo}: ${checkedLabels.length}/${HSE_LOTO_CHECKLIST.length} ítems verificados (${checkedLabels.join("; ")}).${
-      pendingCount > 0 ? ` Pendientes de cierre: ${pendingCount}.` : " Todos los puntos conformes."
+    const summaryText = `Verificación HSE y bloqueos LOTO en ${activePozo.codigo}: ${checkedLabels.length}/${HSE_LOTO_CHECKLIST.length} puntos verificados (${checkedLabels.join("; ")}).${
+      pendingCount > 0 ? ` Quedan ${pendingCount} puntos abiertos.` : " Verificación cerrada conforme."
     }`;
     setActiveTab("chat");
+    setChatMode("reporte");
     await sendChatPayload(summaryText, null, null, "reporte");
   };
 
@@ -1170,7 +1332,7 @@ export default function HomePage() {
     );
   }
 
-  // ==================== LOGIN LIMPIO POR NOMBRE + PIN ====================
+  // ==================== LOGIN LIMPIO POR DNI O LEGAJO + PIN ====================
   if (!auth) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-[#0B0D11] p-5">
@@ -1189,29 +1351,21 @@ export default function HomePage() {
           <form onSubmit={handleLogin} className="space-y-5">
             <div>
               <label
-                htmlFor="login-nombre"
+                htmlFor="login-identificador"
                 className="mb-2 block text-sm font-semibold text-[#9CA3AF]"
               >
-                Nombre y Apellido
+                DNI o Legajo
               </label>
               <input
-                id="login-nombre"
+                id="login-identificador"
                 type="text"
-                list="operadores-list"
-                autoComplete="name"
-                value={nombreInput}
-                onChange={(e) => setNombreInput(e.target.value)}
-                placeholder="Ingresá tu nombre y apellido"
+                autoComplete="username"
+                value={identificadorInput}
+                onChange={(e) => setIdentificadorInput(e.target.value)}
+                placeholder="Ingresá tu DNI o Legajo"
                 className="h-14 w-full rounded-2xl border border-[#232834] bg-[#0B0D11] px-4 text-base text-[#F5F3EA] placeholder-[#9CA3AF]/60 outline-none transition focus:border-[#A3F700]"
                 required
               />
-              {operatorSuggestions.length > 0 && (
-                <datalist id="operadores-list">
-                  {operatorSuggestions.map((name) => (
-                    <option key={name} value={name} />
-                  ))}
-                </datalist>
-              )}
             </div>
 
             <div>
@@ -1273,7 +1427,6 @@ export default function HomePage() {
           dot: "bg-red-500 animate-ping",
           solid: "bg-red-500",
           text: "text-red-300",
-          border: "border-red-500/35 bg-red-500/10",
           pill: "border-red-500/40 bg-red-500/15 text-red-200",
         }
       : riesgoGlobal === "AMARILLO"
@@ -1281,14 +1434,12 @@ export default function HomePage() {
           dot: "bg-amber-400",
           solid: "bg-amber-400",
           text: "text-amber-200",
-          border: "border-amber-400/35 bg-amber-500/10",
           pill: "border-amber-400/40 bg-amber-500/15 text-amber-200",
         }
       : {
           dot: "bg-[#A3F700]",
           solid: "bg-[#A3F700]",
           text: "text-[#A3F700]",
-          border: "border-[#A3F700]/35 bg-[#A3F700]/10",
           pill: "border-[#A3F700]/35 bg-[#A3F700]/15 text-[#A3F700]",
         };
 
@@ -1301,7 +1452,10 @@ export default function HomePage() {
   const totalAlerts = dashboard?.alertas.length ?? 0;
   const eventos = dashboard?.eventos ?? [];
   const cuadrilla = dashboard?.cuadrilla ?? [];
-  const ultimoRelevo = dashboard?.ultimo_evento_relevo ?? null;
+  const pendientesRelevo =
+    dashboard?.pendientes_relevo ??
+    eventos.filter((ev) => (ev.estado || "CERRADO") === "ABIERTO");
+  const ultimoRelevoAbierto = pendientesRelevo[0] ?? null;
 
   const quickChips = isClosedWell
     ? HISTORICO_CHIPS
@@ -1311,7 +1465,6 @@ export default function HomePage() {
     ? RELEVO_CHIPS
     : [];
 
-  // Permisos columna derecha: SUPERVISOR ve IoT, HSE ve Auditoría SOP & LOTO, GERENCIA/Cerrado vista limpia 2 columnas
   const showIotPanel = isSupervisor && !isReadOnlyWell;
   const showHseAuditPanel = isHse && !isReadOnlyWell;
   const hasRightPanel = showIotPanel || showHseAuditPanel;
@@ -1590,7 +1743,6 @@ export default function HomePage() {
                 </button>
               )}
 
-              {/* Botón Mi Perfil en desktop */}
               <button
                 type="button"
                 onClick={openProfileModal}
@@ -1617,7 +1769,7 @@ export default function HomePage() {
             </div>
           </div>
 
-          {/* Barra de Estado Operativo (Compacta 1 fila en móvil Y barra ejecutiva ~56px en desktop) */}
+          {/* Barra de Estado Operativo (Compacta en móvil + 1 sola línea ~56px en desktop) */}
           {inDetailView && activePozo && (
             <>
               {/* Móvil (< 768px) */}
@@ -1661,10 +1813,11 @@ export default function HomePage() {
                     {canViewNpt && (
                       <div className="border-b border-[#232834] pb-2">
                         <p className="text-sm font-bold text-[#F5F3EA]">
-                          NPT: {nptMinutos} min · USD {nptUsd.toLocaleString("es-AR")}
+                          NPT (Tiempo No Productivo): {nptMinutos} min · USD{" "}
+                          {nptUsd.toLocaleString("es-AR")}
                         </p>
                         <p className="text-sm text-[#9CA3AF]">
-                          Tiempo No Productivo (equipo detenido) · Impacto estimado en USD
+                          Equipo detenido · Impacto estimado en USD
                         </p>
                       </div>
                     )}
@@ -1708,11 +1861,11 @@ export default function HomePage() {
                 <div className="flex shrink-0 items-center gap-3">
                   {canViewNpt && (
                     <span
-                      title="Tiempo No Productivo (equipo detenido) · Impacto estimado en USD"
+                      title="NPT (Tiempo No Productivo) · Impacto estimado en USD"
                       className="inline-flex items-center gap-2 rounded-lg border border-[#232834] bg-[#0B0D11] px-3 py-1 text-sm font-bold text-[#F5F3EA]"
                     >
                       <Clock className="h-4 w-4 text-[#9CA3AF]" />
-                      <span>NPT {nptMinutos} min</span>
+                      <span>NPT (Tiempo No Productivo): {nptMinutos} min</span>
                       <span className="text-[#9CA3AF]">·</span>
                       <span className="font-mono">USD {nptUsd.toLocaleString("es-AR")}</span>
                     </span>
@@ -1744,7 +1897,7 @@ export default function HomePage() {
         </div>
       )}
 
-      {/* Banner Cola Offline */}
+      {/* Banner Cola Offline (solo reportes operativos) */}
       <OfflineQueueBanner
         apiUrl={API_URL}
         authToken={auth.token}
@@ -1780,7 +1933,7 @@ export default function HomePage() {
                 Panel de Operaciones · Vaca Muerta
               </h1>
               <p className="mt-1 text-base text-[#9CA3AF]">
-                Comparativa de NPT, riesgo operativo, edición de pozos y cuadrillas
+                Comparativa de NPT (Tiempo No Productivo), riesgo operativo, edición de pozos y cuadrillas
               </p>
             </div>
 
@@ -1804,7 +1957,6 @@ export default function HomePage() {
             </div>
           </div>
 
-          {/* Pestañas Pozos Activos vs Cerrados */}
           <div className="mb-5 inline-flex rounded-xl border border-[#232834] bg-[#13161D] p-1">
             <button
               type="button"
@@ -1870,7 +2022,9 @@ export default function HomePage() {
 
                     <div className="mt-4 grid grid-cols-2 gap-3">
                       <div className="rounded-xl border border-[#232834] bg-[#0B0D11] p-3">
-                        <p className="text-sm font-semibold text-[#9CA3AF]">NPT</p>
+                        <p className="text-sm font-semibold text-[#9CA3AF]">
+                          NPT (Tiempo No Productivo)
+                        </p>
                         <p className="mt-0.5 text-xl font-extrabold text-[#F5F3EA]">
                           {p.npt_minutos} min
                         </p>
@@ -2022,7 +2176,7 @@ export default function HomePage() {
               )}
             </div>
 
-            {/* Banner de Relevo de Cuadrilla */}
+            {/* Banner de Relevo de Cuadrilla (filtra ÚNICAMENTE eventos ABIERTO) */}
             {activePozo?.estado === "ACTIVO" && cuadrilla.length > 0 && (
               <div className="shrink-0 border-b border-[#232834] bg-[#0B0D11]/60 px-3.5 py-2 md:px-4 md:py-2.5">
                 <button
@@ -2038,6 +2192,11 @@ export default function HomePage() {
                         {cuadrilla.map((m) => m.nombre.split(" ")[0]).join(", ")}
                       </span>
                     </span>
+                    {pendientesRelevo.length > 0 && (
+                      <span className="shrink-0 rounded-md bg-amber-400/20 px-2 py-0.5 text-sm font-bold text-amber-200">
+                        {pendientesRelevo.length} abierto{pendientesRelevo.length > 1 ? "s" : ""}
+                      </span>
+                    )}
                   </div>
                   <span className="shrink-0 text-[#9CA3AF] md:hidden">
                     {mobileCrewExpanded ? (
@@ -2071,21 +2230,29 @@ export default function HomePage() {
                     })}
                   </div>
 
-                  {ultimoRelevo && (
-                    <div className="mt-2 rounded-xl border border-[#232834] bg-[#1A1E28] px-3 py-2 text-sm text-[#F5F3EA]">
+                  {ultimoRelevoAbierto ? (
+                    <div className="mt-2 rounded-xl border border-amber-400/35 bg-[#1A1E28] px-3 py-2 text-sm text-[#F5F3EA]">
                       <span className="mr-2 font-bold text-amber-300">
-                        Pendiente relevo:
+                        Pendiente relevo ({pendientesRelevo.length} abierto
+                        {pendientesRelevo.length > 1 ? "s" : ""}):
                       </span>
                       <span className="text-[#F5F3EA]/95">
-                        {ultimoRelevo.operador} — {ultimoRelevo.resumen_tecnico}
+                        {ultimoRelevoAbierto.equipo
+                          ? `[${ultimoRelevoAbierto.equipo}] `
+                          : ""}
+                        {cleanDisplayText(ultimoRelevoAbierto.resumen_tecnico)}
                       </span>
                     </div>
+                  ) : (
+                    <p className="mt-1.5 text-sm text-[#9CA3AF]">
+                      Sin eventos abiertos pendientes de relevo.
+                    </p>
                   )}
                 </div>
               </div>
             )}
 
-            {/* Historial de Mensajes */}
+            {/* Historial de Mensajes + Tarjeta de Confirmación Humana */}
             <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-3.5 md:p-4">
               {messages.map((msg) => {
                 if (msg.sender === "system") {
@@ -2094,7 +2261,7 @@ export default function HomePage() {
                       <div className="max-w-[94%] rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 py-2 text-center text-sm text-[#9CA3AF]">
                         <span className="font-bold text-[#F5F3EA]">{msg.author}</span>
                         <span className="mx-1.5">·</span>
-                        <span>{msg.text}</span>
+                        <span>{cleanDisplayText(msg.text)}</span>
                       </div>
                     </div>
                   );
@@ -2130,7 +2297,7 @@ export default function HomePage() {
                         <span className="font-mono">{formatTime(msg.timestamp)}</span>
                       </div>
 
-                      <p className="whitespace-pre-wrap">{msg.text}</p>
+                      <p className="whitespace-pre-wrap">{cleanDisplayText(msg.text)}</p>
 
                       {msg.fotoUrl && (
                         <a
@@ -2146,25 +2313,90 @@ export default function HomePage() {
                           />
                         </a>
                       )}
-
-                      {(msg.categoria || (canViewNpt && (msg.nptMinutos ?? 0) > 0)) && (
-                        <div className="mt-2.5 flex flex-wrap gap-2">
-                          {msg.categoria && (
-                            <span className="rounded-md border border-[#323949] bg-[#0B0D11] px-2.5 py-0.5 text-sm font-semibold text-[#9CA3AF]">
-                              {msg.categoria}
-                            </span>
-                          )}
-                          {canViewNpt && (msg.nptMinutos ?? 0) > 0 && (
-                            <span className="rounded-md bg-amber-400/20 px-2.5 py-0.5 text-sm font-bold text-amber-200">
-                              NPT {msg.nptMinutos} min
-                            </span>
-                          )}
-                        </div>
-                      )}
                     </div>
                   </div>
                 );
               })}
+
+              {/* Tarjeta de Confirmación Humana antes de guardar en PostgreSQL / Bitácora */}
+              {pendingConfirmation && (
+                <div className="rounded-2xl border border-[#A3F700]/50 bg-[#1A1E28] p-4 shadow-lg">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[#232834] pb-2.5">
+                    <span className="text-sm font-extrabold uppercase tracking-wide text-[#A3F700]">
+                      Confirmar Registro en Bitácora
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="rounded-md border border-[#323949] bg-[#0B0D11] px-2.5 py-0.5 text-sm font-bold text-[#F5F3EA]">
+                        {pendingConfirmation.categoria}
+                      </span>
+                      <span
+                        className={`rounded-md px-2.5 py-0.5 text-sm font-bold ${
+                          pendingConfirmation.estado === "ABIERTO"
+                            ? "bg-amber-400/20 text-amber-200"
+                            : "bg-[#222733] text-[#9CA3AF]"
+                        }`}
+                      >
+                        {pendingConfirmation.estado}
+                      </span>
+                    </div>
+                  </div>
+
+                  <dl className="space-y-2 text-base">
+                    <div className="flex flex-wrap gap-2">
+                      <dt className="font-semibold text-[#9CA3AF]">Equipo:</dt>
+                      <dd className="font-bold text-[#F5F3EA]">
+                        {pendingConfirmation.equipo || "Por confirmar"}
+                      </dd>
+                    </div>
+
+                    {pendingConfirmation.npt_minutos > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        <dt className="font-semibold text-[#9CA3AF]">Tiempo detenido:</dt>
+                        <dd className="font-bold text-amber-200">
+                          {pendingConfirmation.npt_minutos} min
+                        </dd>
+                      </div>
+                    )}
+
+                    <div>
+                      <dt className="font-semibold text-[#9CA3AF]">Detalle:</dt>
+                      <dd className="mt-0.5 text-[#F5F3EA]">
+                        {cleanDisplayText(pendingConfirmation.resumen_tecnico)}
+                      </dd>
+                    </div>
+                  </dl>
+
+                  {pendingConfirmation.alerta && (
+                    <div className="mt-3 rounded-xl border border-red-500/40 bg-red-500/15 px-3 py-2 text-sm text-red-100">
+                      <span className="font-extrabold">
+                        Alerta {pendingConfirmation.alerta.severidad} ({pendingConfirmation.alerta.eje}):
+                      </span>{" "}
+                      {cleanDisplayText(pendingConfirmation.alerta.titulo)}
+                    </div>
+                  )}
+
+                  <div className="mt-4 flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      disabled={confirmingEvent}
+                      onClick={() => void handleConfirmPendingEvent()}
+                      className="inline-flex h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-[#A3F700] px-4 text-base font-extrabold text-[#0B0D11] transition hover:bg-[#b5ff2e] disabled:opacity-50"
+                    >
+                      <Check className="h-5 w-5" />
+                      {confirmingEvent ? "Guardando..." : "Confirmar y Guardar"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={confirmingEvent}
+                      onClick={handleDiscardPendingEvent}
+                      className="inline-flex h-12 items-center justify-center gap-1.5 rounded-xl border border-[#232834] bg-[#0B0D11] px-4 text-base font-semibold text-red-300 transition hover:bg-red-500/15 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                      Descartar
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {sendingChat && (
                 <div className="flex items-end gap-2.5">
@@ -2172,12 +2404,26 @@ export default function HomePage() {
                     <BrandIsotype className="h-6 w-6" cutoutColor="#0B0D11" />
                   </div>
                   <div className="rounded-2xl rounded-bl-md border border-[#232834] bg-[#1A1E28] px-4 py-3 text-base text-[#9CA3AF]">
-                    Che, Raúl está analizando...
+                    Che, Raúl está procesando...
                   </div>
                 </div>
               )}
               <div ref={chatEndRef} />
             </div>
+
+            {/* Indicador de hilo/repregunta activa */}
+            {draftEvent && !pendingConfirmation && chatMode === "reporte" && (
+              <div className="flex shrink-0 items-center justify-between border-t border-[#232834] bg-[#1A1E28] px-3.5 py-2 text-sm text-[#F5F3EA]">
+                <span>Completando datos del mismo evento (respondé o indicá si falta confirmar)</span>
+                <button
+                  type="button"
+                  onClick={() => setDraftEvent(null)}
+                  className="ml-2 shrink-0 text-sm font-bold text-[#9CA3AF] hover:text-[#F5F3EA]"
+                >
+                  Nuevo tema
+                </button>
+              </div>
+            )}
 
             {/* Chips rápidos */}
             {quickChips.length > 0 && (
@@ -2356,9 +2602,11 @@ export default function HomePage() {
                           {al.severidad} · {formatTime(al.created_at)}
                         </span>
                       </div>
-                      <h3 className="text-base font-bold text-[#F5F3EA]">{al.titulo}</h3>
+                      <h3 className="text-base font-bold text-[#F5F3EA]">
+                        {cleanDisplayText(al.titulo)}
+                      </h3>
                       <p className="mt-1 text-base leading-relaxed text-[#F5F3EA]/90">
-                        {al.descripcion}
+                        {cleanDisplayText(al.descripcion)}
                       </p>
                     </article>
                   ))}
@@ -2396,6 +2644,15 @@ export default function HomePage() {
                           <span className="rounded border border-[#323949] bg-[#0B0D11] px-2 py-0.5 text-sm font-bold text-[#F5F3EA]">
                             {ev.categoria}
                           </span>
+                          <span
+                            className={`rounded px-2 py-0.5 text-sm font-bold ${
+                              ev.estado === "ABIERTO"
+                                ? "bg-amber-400/20 text-amber-200"
+                                : "bg-[#222733] text-[#9CA3AF]"
+                            }`}
+                          >
+                            {ev.estado || "CERRADO"}
+                          </span>
                           <span className="text-base font-bold text-[#F5F3EA]">
                             {ev.operador}
                           </span>
@@ -2405,8 +2662,14 @@ export default function HomePage() {
                         </span>
                       </div>
 
+                      {ev.equipo && (
+                        <p className="mb-1 text-sm font-semibold text-[#9CA3AF]">
+                          Equipo: <span className="text-[#F5F3EA]">{ev.equipo}</span>
+                        </p>
+                      )}
+
                       <p className="text-base leading-relaxed text-[#F5F3EA]/90">
-                        {ev.resumen_tecnico}
+                        {cleanDisplayText(ev.resumen_tecnico)}
                       </p>
 
                       {ev.foto_url && (
@@ -2472,7 +2735,7 @@ export default function HomePage() {
                 >
                   <div>
                     <p className="text-base font-bold text-[#F5F3EA]">Viento 68 km/h</p>
-                    <p className="text-sm text-[#9CA3AF]">Alerta HSE Roja</p>
+                    <p className="text-sm text-[#9CA3AF]">Umbral &gt; 55 km/h · HSE</p>
                   </div>
                   <Wind className="h-5 w-5 shrink-0 text-[#9CA3AF]" />
                 </button>
@@ -2492,7 +2755,7 @@ export default function HomePage() {
                 >
                   <div>
                     <p className="text-base font-bold text-[#F5F3EA]">Presión 9800 psi</p>
-                    <p className="text-sm text-[#9CA3AF]">Alerta Energía Roja</p>
+                    <p className="text-sm text-[#9CA3AF]">Umbral &gt; 9500 psi · Energía</p>
                   </div>
                   <Gauge className="h-5 w-5 shrink-0 text-[#9CA3AF]" />
                 </button>
@@ -2500,7 +2763,7 @@ export default function HomePage() {
             </aside>
           )}
 
-          {/* ==================== COLUMNA DERECHA HSE: AUDITORÍA SOP Y BLOQUEOS LOTO ==================== */}
+          {/* ==================== COLUMNA DERECHA HSE: AUDITORÍA REGLAS Y BLOQUEOS LOTO ==================== */}
           {showHseAuditPanel && (
             <aside
               className={`flex-col gap-3 overflow-y-auto rounded-2xl border border-[#232834] bg-[#13161D] p-4 lg:h-fit ${
@@ -2512,7 +2775,7 @@ export default function HomePage() {
                   <ShieldCheck className="h-5 w-5 shrink-0 text-[#A3F700]" />
                   <div>
                     <h2 className="text-base font-bold text-[#F5F3EA]">
-                      Auditoría SOP y LOTO
+                      Auditoría y Bloqueos LOTO
                     </h2>
                     <p className="text-sm text-[#9CA3AF]">
                       {currentHseChecked.length}/{HSE_LOTO_CHECKLIST.length} verificados
@@ -2558,7 +2821,7 @@ export default function HomePage() {
                 className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#A3F700] px-4 text-sm font-extrabold text-[#0B0D11] transition hover:bg-[#b5ff2e] disabled:opacity-40"
               >
                 <ClipboardCheck className="h-4 w-4" />
-                Registrar Verificación
+                Preparar Registro HSE
               </button>
             </aside>
           )}
@@ -2641,7 +2904,7 @@ export default function HomePage() {
         </nav>
       )}
 
-      {/* ==================== MODAL MI PERFIL (TODOS LOS USUARIOS) ==================== */}
+      {/* ==================== MODAL MI PERFIL ==================== */}
       {showProfileModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"

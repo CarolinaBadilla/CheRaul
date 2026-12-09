@@ -38,6 +38,7 @@ class Usuario(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     legajo: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
+    dni: Mapped[str | None] = mapped_column(String(32), unique=True, index=True, nullable=True)
     nombre: Mapped[str] = mapped_column(String(120), nullable=False)
     cargo: Mapped[str] = mapped_column(String(120), nullable=False)
     rol: Mapped[str] = mapped_column(String(32), nullable=False)  # SUPERVISOR | HSE | GERENCIA
@@ -104,6 +105,8 @@ class Evento(Base):
     )
     operador: Mapped[str] = mapped_column(String(120), nullable=False)
     usuario_rol: Mapped[str] = mapped_column(String(32), nullable=False, default="supervisor")
+    equipo: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    estado: Mapped[str] = mapped_column(String(16), nullable=False, default="CERRADO")
     mensaje_original: Mapped[str] = mapped_column(Text, nullable=False)
     resumen_tecnico: Mapped[str] = mapped_column(Text, nullable=False)
     categoria: Mapped[str] = mapped_column(String(32), nullable=False)

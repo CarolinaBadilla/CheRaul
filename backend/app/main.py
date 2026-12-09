@@ -25,6 +25,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai_service import (
     answer_management_query,
+    apply_deterministic_rules,
+    clean_plain_text,
     get_embedding,
     process_supervisor_input,
 )
@@ -43,16 +45,37 @@ from app.security import (
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 NPT_USD_PER_MIN = 85
+ART_TZ = timezone(timedelta(hours=-3))
 HSE_WARNING_KEYWORDS = ("suspensión", "suspension", "viento", "58 km/h", "barro")
 AXIS_DISPLAY_LABELS = {
     "HSE": "HSE",
     "LOGISTICA": "LOGÍSTICA",
     "ENERGIA": "ENERGÍA",
 }
+DEFAULT_USER_DNIS = {
+    "LEG-104": "35111222",
+    "LEG-108": "36222333",
+    "LEG-312": "34333444",
+    "LEG-901": "28999000",
+}
 
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _format_art_dt(dt: datetime | None = None) -> str:
+    target = dt or _utcnow()
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=timezone.utc)
+    return target.astimezone(ART_TZ).strftime("%d/%m/%Y %H:%M")
+
+
+def _format_art_time(dt: datetime | None) -> str:
+    if not dt:
+        return "-"
+    target = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return target.astimezone(ART_TZ).strftime("%H:%M")
 
 
 def _compute_global_risk(alertas: list[Alerta], eventos: list[Evento]) -> tuple[str, str]:
@@ -82,6 +105,17 @@ async def _ensure_default_seed() -> None:
         count = (await db.execute(select(func.count(Usuario.id)))).scalar_one()
         if count == 0:
             await _seed_demo_data(db)
+            return
+
+        # Backfill de DNI en instalaciones previas para habilitar login por DNI de inmediato
+        users_res = await db.execute(select(Usuario))
+        updated = False
+        for usr in users_res.scalars().all():
+            if not usr.dni and usr.legajo in DEFAULT_USER_DNIS:
+                usr.dni = DEFAULT_USER_DNIS[usr.legajo]
+                updated = True
+        if updated:
+            await db.commit()
 
 
 @asynccontextmanager
@@ -113,14 +147,20 @@ app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
 
 
 class LoginRequest(BaseModel):
-    nombre: str | None = Field(default=None, max_length=120)
+    identificador: str | None = Field(default=None, max_length=120)
+    dni: str | None = Field(default=None, max_length=32)
     legajo: str | None = Field(default=None, max_length=32)
+    nombre: str | None = Field(default=None, max_length=120)
     pin: str = Field(..., min_length=4, max_length=8)
 
 
 def _fold_text(value: str) -> str:
     nfkd = unicodedata.normalize("NFKD", value or "")
     return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).strip().lower()
+
+
+def _digits_only(value: str) -> str:
+    return re.sub(r"\D+", "", value or "")
 
 
 class ChatRequest(BaseModel):
@@ -133,6 +173,20 @@ class ChatRequest(BaseModel):
     audio_b64: str | None = None
     mime_type: str | None = None
     foto_url: str | None = None
+    draft_event: dict | None = None
+
+
+class ConfirmEventoRequest(BaseModel):
+    pozo_id: int | None = None
+    turno_id: int | None = None
+    categoria: str = "ENERGIA"
+    equipo: str = "Por confirmar"
+    estado: Literal["ABIERTO", "CERRADO"] = "ABIERTO"
+    npt_minutos: int = Field(default=0, ge=0)
+    resumen_tecnico: str = Field(..., min_length=3)
+    mensaje_original: str = Field(..., min_length=1)
+    foto_url: str | None = None
+    alerta: dict | None = None
 
 
 class TelemetryMockRequest(BaseModel):
@@ -200,6 +254,7 @@ def _serialize_usuario(usuario: Usuario) -> dict:
     return {
         "id": usuario.id,
         "legajo": usuario.legajo,
+        "dni": usuario.dni,
         "nombre": usuario.nombre,
         "cargo": usuario.cargo,
         "rol": usuario.rol,
@@ -224,8 +279,10 @@ def _serialize_evento(evento: Evento) -> dict:
         "turno_id": evento.turno_id,
         "operador": evento.operador,
         "usuario_rol": evento.usuario_rol,
+        "equipo": evento.equipo or "Por confirmar",
+        "estado": evento.estado or "CERRADO",
         "mensaje_original": evento.mensaje_original,
-        "resumen_tecnico": evento.resumen_tecnico,
+        "resumen_tecnico": clean_plain_text(evento.resumen_tecnico),
         "categoria": evento.categoria,
         "npt_minutos": evento.npt_minutos,
         "foto_url": evento.foto_url,
@@ -411,61 +468,79 @@ async def _get_well_crew(db: AsyncSession, pozo_id: int) -> list[dict]:
 
 
 async def _build_rag_context(db: AsyncSession, pozo: Pozo, turno: Turno, query_text: str) -> str:
+    # Siempre incluir los últimos 15 eventos confirmados del pozo en orden cronológico
+    recent_res = await db.execute(
+        select(Evento)
+        .where(Evento.turno_id == turno.id)
+        .order_by(Evento.created_at.desc(), Evento.id.desc())
+        .limit(15)
+    )
+    recent_eventos = list(reversed(list(recent_res.scalars().all())))
+    seen_ids = {ev.id for ev in recent_eventos}
+
+    semantic_eventos: list[Evento] = []
     if query_text.strip():
         query_emb = await get_embedding(query_text)
         sops_res = await db.execute(
             select(SOP)
             .where(SOP.embedding.is_not(None))
             .order_by(SOP.embedding.cosine_distance(query_emb))
-            .limit(3)
+            .limit(4)
         )
-        eventos_res = await db.execute(
+        sem_res = await db.execute(
             select(Evento)
             .where(Evento.turno_id == turno.id, Evento.embedding.is_not(None))
             .order_by(Evento.embedding.cosine_distance(query_emb))
-            .limit(6)
+            .limit(5)
         )
+        for ev in sem_res.scalars().all():
+            if ev.id not in seen_ids:
+                semantic_eventos.append(ev)
+                seen_ids.add(ev.id)
     else:
         sops_res = await db.execute(select(SOP).limit(4))
-        eventos_res = await db.execute(
-            select(Evento)
-            .where(Evento.turno_id == turno.id)
-            .order_by(Evento.created_at.desc(), Evento.id.desc())
-            .limit(6)
-        )
 
     alertas_res = await db.execute(
         select(Alerta)
         .where(Alerta.turno_id == turno.id)
         .order_by(Alerta.created_at.desc(), Alerta.id.desc())
-        .limit(6)
+        .limit(10)
     )
 
     sops = list(sops_res.scalars().all())
-    eventos = list(eventos_res.scalars().all())
+    eventos = sorted(
+        recent_eventos + semantic_eventos,
+        key=lambda e: (e.created_at or _utcnow(), e.id),
+    )
     alertas = list(alertas_res.scalars().all())
 
     lines = [
         f"POZO: {pozo.codigo} ({pozo.nombre}) | Estado: {pozo.estado} | Set: {pozo.set_activo} | Etapa actual: {pozo.etapa_actual}",
         "",
-        "SOPS APLICABLES:",
+        "REGLAS OPERATIVAS DE LA EMPRESA:",
     ]
     for sop in sops:
-        lines.append(f"- [{sop.categoria}] {sop.titulo}: {sop.contenido}")
+        lines.append(f"- [{sop.categoria}] {sop.titulo}: {clean_plain_text(sop.contenido)}")
 
-    lines.append("\nEVENTOS RELEVANTES DEL POZO:")
+    lines.append("\nBITÁCORA CRONOLÓGICA DEL POZO (ÚLTIMOS EVENTOS CONFIRMADOS):")
     if eventos:
         for ev in eventos:
+            ts = _format_art_dt(ev.created_at)
+            eq = ev.equipo or "Por confirmar"
+            st = ev.estado or "CERRADO"
             lines.append(
-                f"- [{ev.categoria}] {ev.operador} (NPT {ev.npt_minutos} min): {ev.resumen_tecnico}"
+                f"- ({ts}) [{ev.categoria} | Estado: {st} | Equipo: {eq}] {ev.operador} "
+                f"(NPT Tiempo No Productivo: {ev.npt_minutos} min): {clean_plain_text(ev.resumen_tecnico)}"
             )
     else:
-        lines.append("- Sin eventos previos registrados.")
+        lines.append("- Sin eventos confirmados registrados.")
 
-    lines.append("\nALERTAS DEL POZO:")
+    lines.append("\nALERTAS ACTIVAS DEL POZO:")
     if alertas:
         for al in alertas:
-            lines.append(f"- [{al.eje} / {al.severidad}] {al.titulo}: {al.descripcion}")
+            lines.append(
+                f"- [{al.eje} / {al.severidad}] {clean_plain_text(al.titulo)}: {clean_plain_text(al.descripcion)}"
+            )
     else:
         lines.append("- Sin alertas activas.")
 
@@ -547,9 +622,10 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
     db.add_all([turno_aguada, turno_loma, turno_bajada])
     await db.flush()
 
-    # 2. Usuarios (4)
+    # 2. Usuarios (4) con DNI y Legajo
     u_martin = Usuario(
         legajo="LEG-104",
+        dni="35111222",
         nombre="Martín Pereyra",
         cargo="Supervisor Campo (Turno Saliente)",
         rol="SUPERVISOR",
@@ -557,6 +633,7 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
     )
     u_facundo = Usuario(
         legajo="LEG-108",
+        dni="36222333",
         nombre="Facundo Ríos",
         cargo="Supervisor Campo (Turno Relevo)",
         rol="SUPERVISOR",
@@ -564,6 +641,7 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
     )
     u_luciana = Usuario(
         legajo="LEG-312",
+        dni="34333444",
         nombre="Luciana Benítez",
         cargo="Especialista HSE",
         rol="HSE",
@@ -571,6 +649,7 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
     )
     u_laura = Usuario(
         legajo="LEG-901",
+        dni="28999000",
         nombre="Ing. Laura Méndez",
         cargo="Gerencia / Company Man",
         rol="GERENCIA",
@@ -609,9 +688,18 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
         )
 
     # 5. Eventos y alertas de los 3 pozos
+    aguada_defaults = [
+        ("Manifold de alta presión - Línea 3", "CERRADO"),
+        ("Tolva / Izaje de cajas de arena", "ABIERTO"),
+        ("Tolva de arena / Acceso ripio km 4", "ABIERTO"),
+    ]
     eventos_seed_all: list[tuple[int, dict]] = []
-    for ev in seed_data.get("eventos", []):
-        eventos_seed_all.append((turno_aguada.id, ev))
+    for idx, ev in enumerate(seed_data.get("eventos", [])):
+        ev_copy = dict(ev)
+        if idx < len(aguada_defaults):
+            ev_copy.setdefault("equipo", aguada_defaults[idx][0])
+            ev_copy.setdefault("estado", aguada_defaults[idx][1])
+        eventos_seed_all.append((turno_aguada.id, ev_copy))
 
     # Eventos históricos para el pozo cerrado PAD-LOMA-CAMPANA-12
     eventos_seed_all.extend(
@@ -621,9 +709,11 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
                 {
                     "operador": "Martín Pereyra",
                     "usuario_rol": "supervisor",
+                    "equipo": "Manifold SET-02",
+                    "estado": "CERRADO",
                     "mensaje_original": "Cerramos la etapa 24 en Loma Campana 12 sin novedades de presión. Se ejecutó desplazamiento final y aislamiento LOTO del manifold.",
                     "resumen_tecnico": "Finalización de etapa 24 en SET-02 (PAD-LOMA-CAMPANA-12) con desplazamiento completo, purga a 0 psi y bloqueo LOTO para inicio de rig-down.",
-                    "categoria": "ENERGIA",
+                    "categoria": "HSE",
                     "npt_minutos": 0,
                 },
             ),
@@ -632,9 +722,11 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
                 {
                     "operador": "Facundo Ríos",
                     "usuario_rol": "supervisor",
+                    "equipo": "Grúa y líneas de alta SET-02",
+                    "estado": "CERRADO",
                     "mensaje_original": "Completamos desarme de líneas de alta y limpieza de locación con inspección HSE aprobada. Demora de 20 min esperando grúa por lluvia.",
                     "resumen_tecnico": "Rig-down completo de líneas de alta presión y liberación HSE de locación en PAD-LOMA-CAMPANA-12. Demora menor de grúa por llovizna (NPT: 20 min).",
-                    "categoria": "LOGISTICA",
+                    "categoria": "HSE",
                     "npt_minutos": 20,
                 },
             ),
@@ -649,8 +741,10 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
                 {
                     "operador": "Luciana Benítez",
                     "usuario_rol": "supervisor",
+                    "equipo": "Anemómetro y tolva Pad-07",
+                    "estado": "ABIERTO",
                     "mensaje_original": "Inspección HSE en Bajada del Palo 07 antes de etapa 8: anemómetro en 46 km/h, zona roja delimitada y señalero en tolva en alerta amarilla.",
-                    "resumen_tecnico": "Control preventivo HSE previo a etapa 8 en SET-01 (PAD-BAJADA-DEL-PALO-07). Viento en 46 km/h bajo alerta amarilla con monitoreo cada 15 min según SOP.",
+                    "resumen_tecnico": "Control preventivo HSE previo a etapa 8 en SET-01 (PAD-BAJADA-DEL-PALO-07). Viento en 46 km/h bajo alerta amarilla con monitoreo cada 15 min según reglas operativas de la empresa.",
                     "categoria": "HSE",
                     "npt_minutos": 0,
                 },
@@ -660,6 +754,8 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
                 {
                     "operador": "Luciana Benítez",
                     "usuario_rol": "supervisor",
+                    "equipo": "Blender SET-01",
+                    "estado": "CERRADO",
                     "mensaje_original": "Recalibración de sensor de densidad en blender de SET-01 antes de bombear arena 40/70 en etapa 8. Tomó 15 minutos.",
                     "resumen_tecnico": "Calibración preventiva de densímetro en blender de SET-01 antes del inicio de etapa 8 (PAD-BAJADA-DEL-PALO-07). NPT registrado: 15 min.",
                     "categoria": "ENERGIA",
@@ -677,18 +773,24 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
     )
 
     for (tid, ev_item), emb in zip(eventos_seed_all, evento_embeddings):
-        categoria = _normalize_category(ev_item["categoria"])
+        categoria_raw = _normalize_category(ev_item["categoria"])
+        resumen_clean = clean_plain_text(ev_item["resumen_tecnico"])
+        categoria, _ = apply_deterministic_rules(
+            ev_item["mensaje_original"], resumen_clean, categoria_raw, None
+        )
         npt_minutos = int(ev_item.get("npt_minutos", 0))
         hash_integridad = compute_hash(
-            f"{tid}|{ev_item['operador']}|{ev_item['mensaje_original']}|{ev_item['resumen_tecnico']}|{categoria}|{npt_minutos}"
+            f"{tid}|{ev_item['operador']}|{ev_item['mensaje_original']}|{resumen_clean}|{categoria}|{npt_minutos}"
         )
         db.add(
             Evento(
                 turno_id=tid,
                 operador=ev_item["operador"],
                 usuario_rol=_normalize_role(ev_item.get("usuario_rol", "supervisor")),
+                equipo=ev_item.get("equipo", "Por confirmar"),
+                estado=ev_item.get("estado", "CERRADO"),
                 mensaje_original=ev_item["mensaje_original"],
-                resumen_tecnico=ev_item["resumen_tecnico"],
+                resumen_tecnico=resumen_clean,
                 categoria=categoria,
                 npt_minutos=npt_minutos,
                 foto_url=ev_item.get("foto_url"),
@@ -705,8 +807,8 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
                 turno_id=turno_aguada.id,
                 eje=_normalize_category(al_item["eje"]),
                 severidad=_normalize_severity(al_item["severidad"]),
-                titulo=al_item["titulo"],
-                descripcion=al_item["descripcion"],
+                titulo=clean_plain_text(al_item["titulo"]),
+                descripcion=clean_plain_text(al_item["descripcion"]),
             )
         )
 
@@ -717,8 +819,8 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
             severidad="AMARILLA",
             titulo="Alerta Amarilla por viento en pad (46 km/h)",
             descripcion=(
-                "Ráfagas entre 40 y 55 km/h en PAD-BAJADA-DEL-PALO-07. Operar descarga de arena "
-                "con señalero dedicado y control de anemómetro cada 15 minutos según SOP."
+                "Ráfagas entre 40 y 55 km/h en PAD-BAJADA-DEL-PALO-07. Monitoreo de anemómetro "
+                "cada 15 minutos conforme a las reglas operativas de la empresa."
             ),
         )
     )
@@ -750,20 +852,23 @@ async def auth_operators(db: AsyncSession = Depends(get_db)) -> dict:
 
 @app.post("/api/auth/login")
 async def auth_login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> dict:
-    query = (payload.nombre or payload.legajo or "").strip()
-    if len(query) < 2:
-        raise HTTPException(status_code=400, detail="Ingresá tu nombre y apellido.")
+    raw_id = (payload.identificador or payload.dni or payload.legajo or payload.nombre or "").strip()
+    if len(raw_id) < 2:
+        raise HTTPException(status_code=400, detail="Ingresá tu DNI o Legajo.")
 
-    q_fold = _fold_text(query)
+    q_fold = _fold_text(raw_id)
+    q_digits = _digits_only(raw_id)
+
     res = await db.execute(select(Usuario).order_by(Usuario.id.asc()))
     all_users = list(res.scalars().all())
 
     exact_matches: list[Usuario] = []
     partial_matches: list[Usuario] = []
     for u in all_users:
-        name_fold = _fold_text(u.nombre)
+        dni_digits = _digits_only(u.dni or "")
         legajo_fold = _fold_text(u.legajo)
-        if q_fold == name_fold or q_fold == legajo_fold:
+        name_fold = _fold_text(u.nombre)
+        if (q_digits and dni_digits and q_digits == dni_digits) or q_fold == legajo_fold or q_fold == name_fold:
             exact_matches.append(u)
         elif q_fold in name_fold:
             partial_matches.append(u)
@@ -774,7 +879,7 @@ async def auth_login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) 
         None,
     )
     if not matched_user:
-        raise HTTPException(status_code=401, detail="Nombre o PIN incorrecto.")
+        raise HTTPException(status_code=401, detail="DNI, Legajo o PIN incorrecto.")
 
     pozo_default, pozos_disponibles = await _get_pozos_for_user(db, matched_user)
     token = create_auth_token(matched_user.id, matched_user.legajo, matched_user.rol)
@@ -843,18 +948,26 @@ async def chat(
             raise HTTPException(status_code=400, detail="Las consultas requieren texto.")
         try:
             context = await _build_rag_context(db, pozo, turno, payload.texto)
-            answer = await answer_management_query(payload.texto, context)
+            answer = await answer_management_query(
+                question=payload.texto,
+                context=context,
+                user_rol=user.rol,
+                user_nombre=user.nombre,
+            )
         except (RuntimeError, httpx.HTTPError, ValueError) as exc:
             raise HTTPException(status_code=502, detail=f"Error al procesar con IA: {exc}") from exc
         return {
-            "rol": "gerencia",
+            "rol": user.rol.lower(),
             "modo": "consulta",
+            "estado_flujo": "respuesta",
             "respuesta_chat": answer,
+            "draft_event": None,
+            "pendiente_confirmacion": None,
             "evento": None,
             "alerta": None,
         }
 
-    # Modo reporte operativo: bloquea 403 en pozos cerrados, Gerencia o asignaciones inactivas
+    # Modo reporte operativo en 2 pasos: NO persiste en DB hasta confirmación humana
     await _check_well_access(db, user, pozo, require_write=True)
 
     try:
@@ -864,30 +977,102 @@ async def chat(
             audio_b64=payload.audio_b64,
             mime_type=payload.mime_type,
             context=context,
+            draft_event=payload.draft_event,
+            operador_nombre=user.nombre,
         )
-        mensaje_original = payload.texto.strip() or "[Reporte por audio]"
-        resumen_tecnico = ai_result["resumen_tecnico"]
-        categoria = ai_result["categoria"]
-        npt_minutos = ai_result["npt_minutos"]
-        embedding = await get_embedding(f"{categoria} | {resumen_tecnico} | {mensaje_original}")
     except HTTPException:
         raise
     except (RuntimeError, httpx.HTTPError, ValueError) as exc:
         raise HTTPException(status_code=502, detail=f"Error al procesar con IA: {exc}") from exc
 
+    attached_photo = payload.foto_url or (
+        payload.draft_event.get("foto_url")
+        if payload.draft_event and not ai_result.get("nuevo_tema")
+        else None
+    )
+
+    structured_payload = {
+        "pozo_id": pozo.id,
+        "turno_id": turno.id,
+        "categoria": ai_result["categoria"],
+        "equipo": ai_result["equipo"],
+        "estado": ai_result["estado"],
+        "npt_minutos": ai_result["npt_minutos"],
+        "resumen_tecnico": ai_result["resumen_tecnico"],
+        "mensaje_original": ai_result["mensaje_original"],
+        "foto_url": attached_photo,
+        "alerta": ai_result["alerta"],
+    }
+
+    if ai_result["necesita_aclaracion"]:
+        return {
+            "rol": "supervisor",
+            "modo": "reporte",
+            "estado_flujo": "repregunta",
+            "respuesta_chat": ai_result["respuesta_chat"],
+            "draft_event": {**structured_payload, "ya_repregunto": True},
+            "pendiente_confirmacion": None,
+            "evento": None,
+            "alerta": None,
+        }
+
+    return {
+        "rol": "supervisor",
+        "modo": "reporte",
+        "estado_flujo": "pendiente_confirmacion",
+        "respuesta_chat": ai_result["respuesta_chat"],
+        "draft_event": None,
+        "pendiente_confirmacion": structured_payload,
+        "evento": None,
+        "alerta": None,
+    }
+
+
+@app.post("/api/eventos/confirmar")
+async def confirmar_evento(
+    payload: ConfirmEventoRequest,
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    pozo, turno = await _resolve_pozo_and_turno(
+        db, pozo_id=payload.pozo_id, turno_id=payload.turno_id
+    )
+    await _check_well_access(db, user, pozo, require_write=True)
+
+    resumen_clean = clean_plain_text(payload.resumen_tecnico)
+    equipo_clean = clean_plain_text(payload.equipo) or "Por confirmar"
+    mensaje_clean = payload.mensaje_original.strip() or resumen_clean
+
+    alerta_in = payload.alerta if isinstance(payload.alerta, dict) else None
+    categoria_final, alerta_final = apply_deterministic_rules(
+        text=mensaje_clean,
+        resumen=resumen_clean,
+        categoria=_normalize_category(payload.categoria),
+        alerta=alerta_in,
+    )
+
+    try:
+        embedding = await get_embedding(
+            f"{categoria_final} | {equipo_clean} | {resumen_clean} | {mensaje_clean}"
+        )
+    except (RuntimeError, httpx.HTTPError, ValueError):
+        embedding = [1e-6] + [0.0] * 1535
+
     operador_nombre = user.nombre
     hash_integridad = compute_hash(
-        f"{turno.id}|{operador_nombre}|{mensaje_original}|{resumen_tecnico}|{categoria}|{npt_minutos}"
+        f"{turno.id}|{operador_nombre}|{equipo_clean}|{payload.estado}|{mensaje_clean}|{resumen_clean}|{categoria_final}|{payload.npt_minutos}"
     )
 
     evento = Evento(
         turno_id=turno.id,
         operador=operador_nombre,
         usuario_rol=user.rol.lower(),
-        mensaje_original=mensaje_original,
-        resumen_tecnico=resumen_tecnico,
-        categoria=categoria,
-        npt_minutos=npt_minutos,
+        equipo=equipo_clean,
+        estado=payload.estado,
+        mensaje_original=mensaje_clean,
+        resumen_tecnico=resumen_clean,
+        categoria=categoria_final,
+        npt_minutos=payload.npt_minutos,
         foto_url=payload.foto_url,
         hash_integridad=hash_integridad,
         embedding=embedding,
@@ -895,14 +1080,13 @@ async def chat(
     db.add(evento)
 
     created_alerta: Alerta | None = None
-    alerta_data = ai_result.get("alerta")
-    if alerta_data:
+    if alerta_final and alerta_final.get("titulo"):
         created_alerta = Alerta(
             turno_id=turno.id,
-            eje=alerta_data["eje"],
-            severidad=alerta_data["severidad"],
-            titulo=alerta_data["titulo"],
-            descripcion=alerta_data["descripcion"],
+            eje=_normalize_category(str(alerta_final.get("eje", categoria_final))),
+            severidad=_normalize_severity(str(alerta_final.get("severidad", "AMARILLA"))),
+            titulo=clean_plain_text(str(alerta_final["titulo"]))[:200],
+            descripcion=clean_plain_text(str(alerta_final.get("descripcion", ""))),
         )
         db.add(created_alerta)
 
@@ -912,12 +1096,7 @@ async def chat(
         await db.refresh(created_alerta)
 
     return {
-        "rol": "supervisor",
-        "modo": "reporte",
-        "respuesta_chat": ai_result["respuesta_chat"],
-        "resumen_tecnico": resumen_tecnico,
-        "categoria": categoria,
-        "npt_minutos": npt_minutos,
+        "status": "ok",
         "evento": _serialize_evento(evento),
         "alerta": _serialize_alerta(created_alerta) if created_alerta else None,
     }
@@ -950,12 +1129,14 @@ async def dashboard(
     npt_minutos = sum(ev.npt_minutos for ev in eventos)
     npt_usd = npt_minutos * NPT_USD_PER_MIN
     riesgo_global, riesgo_motivo = _compute_global_risk(alertas, eventos)
+    pendientes_relevo = [ev for ev in eventos if (ev.estado or "CERRADO").upper() == "ABIERTO"]
 
     return {
         "pozo": _serialize_pozo_access(pozo, turno.id, user, asignacion_activa=asignacion_activa),
         "turno": _serialize_turno(turno),
         "cuadrilla": cuadrilla,
-        "ultimo_evento_relevo": _serialize_evento(eventos[0]) if eventos else None,
+        "pendientes_relevo": [_serialize_evento(ev) for ev in pendientes_relevo],
+        "ultimo_evento_relevo": _serialize_evento(pendientes_relevo[0]) if pendientes_relevo else None,
         "kpis": {
             "npt_minutos": npt_minutos,
             "npt_usd": npt_usd,
@@ -1035,7 +1216,8 @@ async def handover_report(
 
 
 def _pdf_safe_text(value: str) -> str:
-    text_val = (value or "").replace("—", "-").replace("–", "-")
+    text_val = clean_plain_text(value or "").replace("—", "-").replace("–", "-")
+    text_val = text_val.replace("[Fecha del turno]", _format_art_dt())
     encoded = text_val.encode("latin-1", "ignore").decode("latin-1")
     return xml_escape(encoded)
 
@@ -1118,7 +1300,7 @@ def _build_well_pdf(
         leading=10,
     )
 
-    emit_dt = _utcnow().strftime("%d/%m/%Y %H:%M UTC")
+    emit_dt = _format_art_dt()
     story: list = []
 
     # Encabezado corporativo
@@ -1135,11 +1317,9 @@ def _build_well_pdf(
                     ),
                 ],
                 Paragraph(
-                    _pdf_safe_text(
-                        f"<b>Emitido por:</b> {user.nombre}<br/>"
-                        f"<b>Cargo:</b> {user.cargo}<br/>"
-                        f"<b>Fecha:</b> {emit_dt}"
-                    ),
+                    f"<b>Emitido por:</b> {_pdf_safe_text(user.nombre)}<br/>"
+                    f"<b>Cargo:</b> {_pdf_safe_text(user.cargo)}<br/>"
+                    f"<b>Fecha y hora:</b> {emit_dt}",
                     style_meta,
                 ),
             ]
@@ -1164,11 +1344,10 @@ def _build_well_pdf(
 
     # Datos del pozo
     pozo_info = Paragraph(
-        _pdf_safe_text(
-            f"<b>Pozo:</b> {pozo.codigo} - {pozo.nombre} &nbsp;|&nbsp; "
-            f"<b>Set Activo:</b> {pozo.set_activo} &nbsp;|&nbsp; "
-            f"<b>Etapa Actual:</b> {pozo.etapa_actual}"
-        ),
+        f"<b>Pozo:</b> {_pdf_safe_text(pozo.codigo)} - {_pdf_safe_text(pozo.nombre)} &nbsp;|&nbsp; "
+        f"<b>Set Activo:</b> {_pdf_safe_text(pozo.set_activo)} &nbsp;|&nbsp; "
+        f"<b>Etapa Actual:</b> {pozo.etapa_actual} &nbsp;|&nbsp; "
+        f"<b>Fecha del turno:</b> {emit_dt}",
         style_cell,
     )
     story.append(pozo_info)
@@ -1186,7 +1365,7 @@ def _build_well_pdf(
     kpi_table = Table(
         [
             [
-                Paragraph("<b>NPT Acumulado</b>", style_cell_bold),
+                Paragraph("<b>NPT (Tiempo No Productivo)</b>", style_cell_bold),
                 Paragraph("<b>Impacto Estimado</b>", style_cell_bold),
                 Paragraph("<b>Estado Operativo y Riesgo</b>", style_cell_bold),
                 Paragraph("<b>Eventos</b>", style_cell_bold),
@@ -1200,7 +1379,7 @@ def _build_well_pdf(
                 Paragraph(str(len(alertas)), style_cell),
             ],
         ],
-        colWidths=[28 * mm, 32 * mm, 82 * mm, 20 * mm, 20 * mm],
+        colWidths=[34 * mm, 30 * mm, 78 * mm, 20 * mm, 20 * mm],
     )
     kpi_table.setStyle(
         TableStyle(
@@ -1231,7 +1410,7 @@ def _build_well_pdf(
             ]
         ]
         for al in alertas:
-            ts = al.created_at.strftime("%H:%M") if al.created_at else "-"
+            ts = _format_art_time(al.created_at)
             al_rows.append(
                 [
                     Paragraph(_pdf_safe_text(al.eje), style_cell_bold),
@@ -1284,14 +1463,19 @@ def _build_well_pdf(
             ]
         ]
         for idx, ev in enumerate(eventos, start=1):
-            ts = ev.created_at.strftime("%H:%M") if ev.created_at else "-"
+            ts = _format_art_time(ev.created_at)
+            eq_label = _pdf_safe_text(ev.equipo or "Por confirmar")
+            st_label = _pdf_safe_text(ev.estado or "CERRADO")
             ev_rows.append(
                 [
                     Paragraph(str(idx), style_cell),
                     Paragraph(ts, style_cell),
-                    Paragraph(_pdf_safe_text(ev.categoria), style_cell_bold),
+                    Paragraph(f"{_pdf_safe_text(ev.categoria)}<br/>({st_label})", style_cell_bold),
                     Paragraph(_pdf_safe_text(ev.operador), style_cell),
-                    Paragraph(_pdf_safe_text(ev.resumen_tecnico), style_cell),
+                    Paragraph(
+                        f"<b>Equipo:</b> {eq_label}<br/>{_pdf_safe_text(ev.resumen_tecnico)}",
+                        style_cell,
+                    ),
                     Paragraph(f"{ev.npt_minutos}m", style_cell),
                     Paragraph(_pdf_safe_text(ev.hash_integridad), style_cell_mono),
                 ]
@@ -1328,10 +1512,8 @@ def _build_well_pdf(
     story.append(Spacer(1, 6 * mm))
     story.append(
         Paragraph(
-            _pdf_safe_text(
-                f"<b>Sello de Integridad del Parte (SHA-256):</b> {seal} &nbsp;|&nbsp; "
-                "Che, Raúl · Pase de turno por pozo · Un turno termina. La operación continúa."
-            ),
+            f"<b>Sello de Integridad del Parte (SHA-256):</b> {_pdf_safe_text(seal)} &nbsp;|&nbsp; "
+            "Che, Raúl · Pase de turno por pozo · Un turno termina. La operación continúa.",
             style_cell_mono,
         )
     )
@@ -1473,11 +1655,10 @@ async def telemetry_mock(
             turno_id=turno.id,
             eje="HSE",
             severidad="ROJA",
-            titulo=f"Alerta IoT: Viento sobre límite operativo ({payload.valor:g} {payload.unidad})",
+            titulo="Viento supera umbral de 55 km/h",
             descripcion=(
                 f"El sensor '{payload.sensor}' registró {payload.valor:g} {payload.unidad}, "
-                "superando el límite SOP de 55 km/h para izaje y descarga de arena en tolva. "
-                "Suspender maniobras de izaje de inmediato."
+                "superando el umbral fijo de 55 km/h establecido en las reglas operativas de la empresa."
             ),
         )
     elif (
@@ -1490,11 +1671,10 @@ async def telemetry_mock(
             turno_id=turno.id,
             eje="ENERGIA",
             severidad="ROJA",
-            titulo=f"Alerta IoT: Sobrepresión en manifold ({payload.valor:g} {payload.unidad})",
+            titulo="Presión supera umbral de 9500 psi",
             descripcion=(
                 f"El sensor '{payload.sensor}' registró {payload.valor:g} {payload.unidad}, "
-                "superando el umbral de seguridad de 9.500 psi. Verificar válvulas de alivio, "
-                "reducir régimen de bombeo y validar integridad del manifold."
+                "superando el umbral fijo de 9500 psi establecido en las reglas operativas de la empresa."
             ),
         )
 
