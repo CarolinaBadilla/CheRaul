@@ -15,7 +15,7 @@ from xml.sax.saxutils import escape as xml_escape
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from reportlab.lib import colors
@@ -40,6 +40,7 @@ from app.config import settings
 from app.database import AsyncSessionLocal, get_db, init_db
 from app.models import Alerta, AsignacionPozo, Equipo, Evento, Pozo, SOP, Turno, Usuario
 from app.security import (
+    SAFE_UPLOAD_FILENAME_RE,
     UPLOAD_DIR,
     api_rate_limiter,
     compute_hash,
@@ -3062,12 +3063,49 @@ async def get_equipo_by_qr(
     }
 
 
+_UPLOAD_MEDIA_TYPES = {
+    ".jpg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+
+
+@app.get("/api/uploads/{filename}")
+async def serve_uploaded_image(filename: str, request: Request) -> FileResponse:
+    """Sirve imágenes subidas bajo /api/uploads/ (compatible con proxy inverso /api/*)."""
+    api_rate_limiter.enforce(
+        "uploads_read",
+        f"ip:{get_client_ip(request)}",
+        max_requests=120,
+        window_seconds=60,
+    )
+    clean_name = (filename or "").strip()
+    if not SAFE_UPLOAD_FILENAME_RE.fullmatch(clean_name):
+        log_security_event("upload_read_invalid_filename", ip=get_client_ip(request), filename=clean_name[:64])
+        raise HTTPException(status_code=400, detail="Nombre de archivo inválido.")
+
+    upload_root = UPLOAD_DIR.resolve()
+    file_path = (upload_root / clean_name).resolve()
+    if file_path.parent != upload_root or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Imagen no encontrada.")
+
+    media_type = _UPLOAD_MEDIA_TYPES.get(file_path.suffix.lower(), "application/octet-stream")
+    return FileResponse(
+        path=str(file_path),
+        media_type=media_type,
+        headers={
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @app.post("/api/tts")
 async def synthesize_speech(
     payload: TTSRequest,
     request: Request,
     user: Usuario = Depends(get_current_user),
-) -> StreamingResponse:
+) -> Response:
     api_rate_limiter.enforce(
         "tts",
         f"u:{user.id}:{get_client_ip(request)}",
@@ -3079,6 +3117,52 @@ async def synthesize_speech(
     if not texto_limpio:
         raise HTTPException(status_code=400, detail="No hay texto válido para sintetizar.")
 
+    api_key = os.getenv("OPENROUTER_API_KEY", "").strip() or settings.OPENROUTER_API_KEY
+    tts_model = os.getenv("TTS_MODEL", "").strip() or settings.TTS_MODEL or "elevenlabs/eleven-flash-v2.5"
+    tts_voice = os.getenv("TTS_VOICE", "").strip() or settings.TTS_VOICE or "brian"
+    tts_url = f"{settings.OPENROUTER_BASE_URL}/audio/speech"
+
+    # 1. Primario: ElevenLabs vía OpenRouter (/audio/speech)
+    if api_key:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=6.0)) as client:
+                resp = await client.post(
+                    tts_url,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                        "HTTP-Referer": "https://cheraul.local",
+                        "X-Title": "Che Raul Vaca Muerta Ops",
+                    },
+                    json={
+                        "model": tts_model,
+                        "input": texto_limpio,
+                        "voice": tts_voice,
+                        "response_format": "mp3",
+                    },
+                )
+            content_type = (resp.headers.get("content-type") or "").lower()
+            if (
+                resp.status_code == 200
+                and content_type.startswith("audio/")
+                and len(resp.content) > 500
+            ):
+                return Response(
+                    content=resp.content,
+                    media_type="audio/mpeg",
+                    headers={"Cache-Control": "no-store"},
+                )
+
+            logger.warning(
+                "[TTS OpenRouter FALLBACK] status=%s content_type=%s bytes=%s",
+                resp.status_code,
+                content_type,
+                len(resp.content or b""),
+            )
+        except Exception as exc:
+            logger.warning("[TTS OpenRouter EXCEPTION -> FALLBACK edge-tts] %s: %s", type(exc).__name__, exc)
+
+    # 2. Respaldo automático: edge-tts con voz masculina argentina (es-AR-TomasNeural)
     try:
         import edge_tts
 

@@ -54,7 +54,8 @@ BLOCKED_UPLOAD_MIMES = {
     "application/x-httpd-php",
 }
 ALLOWED_UPLOAD_EXTENSIONS = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".mpo"}
-SAFE_FOTO_URL_RE = re.compile(r"^/uploads/[0-9a-f]{32}\.(?:jpg|png|webp)$")
+SAFE_UPLOAD_FILENAME_RE = re.compile(r"^[0-9a-f]{32}\.(?:jpg|png|webp)$")
+SAFE_FOTO_URL_RE = re.compile(r"^/(?:api/)?uploads/([0-9a-f]{32}\.(?:jpg|png|webp))$")
 
 _SENSITIVE_LOG_KEYS = {
     "pin",
@@ -401,10 +402,11 @@ def validate_foto_url(foto_url: str | None) -> str | None:
     cleaned = foto_url.strip()
     if not cleaned:
         return None
-    if not SAFE_FOTO_URL_RE.fullmatch(cleaned):
+    match = SAFE_FOTO_URL_RE.fullmatch(cleaned)
+    if not match:
         log_security_event("invalid_foto_url_rejected", foto_url=cleaned[:80])
         raise HTTPException(status_code=400, detail="Ruta de imagen adjunta inválida.")
-    return cleaned
+    return f"/api/uploads/{match.group(1)}"
 
 
 def validate_audio_base64(audio_b64: str | None) -> None:
@@ -523,4 +525,4 @@ async def validate_and_save_image(file: UploadFile) -> str:
             detail="No se pudo guardar la imagen en el servidor. Intentá nuevamente.",
         ) from exc
 
-    return f"/uploads/{filename}"
+    return f"/api/uploads/{filename}"

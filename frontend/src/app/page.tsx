@@ -236,8 +236,12 @@ function cleanDisplayText(raw: string): string {
 
 function resolveMediaUrl(url: string | null | undefined): string | null {
   if (!url) return null;
-  if (url.startsWith("http://") || url.startsWith("https://")) return url;
-  return `${API_URL}${url}`;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed;
+  // Normalizar rutas legacy /uploads/... a /api/uploads/... para el proxy inverso
+  const normalized = trimmed.startsWith("/uploads/") ? `/api${trimmed}` : trimmed;
+  return `${API_URL}${normalized}`;
 }
 
 function formatTime(iso: string | null | undefined): string {
@@ -389,6 +393,7 @@ export default function HomePage() {
   const [mensajesRelevo, setMensajesRelevo] = useState<Record<number, ChatMessage[]>>({});
   const [inputText, setInputText] = useState("");
   const [pendingPhotoUrl, setPendingPhotoUrl] = useState<string | null>(null);
+  const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [sendingChat, setSendingChat] = useState(false);
   const [queueVersion, setQueueVersion] = useState(0);
@@ -2955,19 +2960,19 @@ export default function HomePage() {
 
                       <p className="whitespace-pre-wrap">{limpiarTextoPlano(msg.text)}</p>
 
-                      {msg.fotoUrl && (
-                        <a
-                          href={resolveMediaUrl(msg.fotoUrl) || "#"}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="mt-2.5 block overflow-hidden rounded-xl border border-[#232834]"
+                      {msg.fotoUrl && resolveMediaUrl(msg.fotoUrl) && (
+                        <button
+                          type="button"
+                          onClick={() => setLightboxImageUrl(resolveMediaUrl(msg.fotoUrl))}
+                          className="group mt-2.5 block w-full overflow-hidden rounded-xl border border-[#232834] bg-[#0B0D11] text-left transition hover:border-[#A3F700]/60"
                         >
                           <img
                             src={resolveMediaUrl(msg.fotoUrl) || ""}
                             alt="Evidencia adjunta"
-                            className="max-h-48 w-full object-cover"
+                            loading="lazy"
+                            className="max-h-52 w-full object-cover transition group-hover:opacity-95"
                           />
-                        </a>
+                        </button>
                       )}
                     </div>
                   </div>
@@ -3021,6 +3026,22 @@ export default function HomePage() {
                       </dd>
                     </div>
                   </dl>
+
+                  {pendingConfirmation.foto_url && resolveMediaUrl(pendingConfirmation.foto_url) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLightboxImageUrl(resolveMediaUrl(pendingConfirmation.foto_url))
+                      }
+                      className="mt-3 block w-full overflow-hidden rounded-xl border border-[#232834] bg-[#0B0D11] transition hover:border-[#A3F700]/60"
+                    >
+                      <img
+                        src={resolveMediaUrl(pendingConfirmation.foto_url) || ""}
+                        alt="Evidencia del evento"
+                        className="max-h-44 w-full object-cover"
+                      />
+                    </button>
+                  )}
 
                   {pendingConfirmation.alerta && (
                     <div className="mt-3 rounded-xl border border-red-500/40 bg-red-500/15 px-3 py-2 text-sm text-red-100">
@@ -3104,16 +3125,20 @@ export default function HomePage() {
             {/* Vista previa foto pendiente */}
             {pendingPhotoUrl && !isReadOnlyWell && chatMode === "reporte" && (
               <div className="flex shrink-0 items-center justify-between border-t border-[#232834] bg-[#0B0D11] px-3.5 py-2">
-                <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setLightboxImageUrl(resolveMediaUrl(pendingPhotoUrl))}
+                  className="flex items-center gap-3 text-left"
+                >
                   <img
                     src={resolveMediaUrl(pendingPhotoUrl) || ""}
                     alt="Vista previa"
                     className="h-11 w-11 rounded-lg border border-[#232834] object-cover"
                   />
                   <span className="text-sm font-semibold text-[#F5F3EA]">
-                    Foto lista para enviar
+                    Foto lista para enviar (tocar para ampliar)
                   </span>
-                </div>
+                </button>
                 <button
                   type="button"
                   onClick={() => setPendingPhotoUrl(null)}
@@ -3349,19 +3374,19 @@ export default function HomePage() {
                         {cleanDisplayText(ev.resumen_tecnico)}
                       </p>
 
-                      {ev.foto_url && (
-                        <a
-                          href={resolveMediaUrl(ev.foto_url) || "#"}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="mt-3 block overflow-hidden rounded-xl border border-[#232834]"
+                      {ev.foto_url && resolveMediaUrl(ev.foto_url) && (
+                        <button
+                          type="button"
+                          onClick={() => setLightboxImageUrl(resolveMediaUrl(ev.foto_url))}
+                          className="group mt-3 block w-full overflow-hidden rounded-xl border border-[#232834] bg-[#0B0D11] text-left transition hover:border-[#A3F700]/60"
                         >
                           <img
                             src={resolveMediaUrl(ev.foto_url) || ""}
                             alt={`Evidencia evento ${ev.id}`}
-                            className="max-h-40 w-full object-cover"
+                            loading="lazy"
+                            className="max-h-44 w-full object-cover transition group-hover:opacity-95"
                           />
-                        </a>
+                        </button>
                       )}
 
                       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
@@ -3561,6 +3586,36 @@ export default function HomePage() {
             </button>
           </div>
         </nav>
+      )}
+
+      {/* ==================== LIGHTBOX DE IMAGEN ADJUNTA ==================== */}
+      {lightboxImageUrl && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Vista ampliada de evidencia"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90 p-4 backdrop-blur-sm"
+          onClick={() => setLightboxImageUrl(null)}
+        >
+          <div
+            className="relative flex max-h-[92dvh] max-w-[96vw] flex-col items-center gap-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxImageUrl(null)}
+              aria-label="Cerrar imagen"
+              className="absolute -top-2 right-0 z-10 inline-flex h-11 w-11 items-center justify-center rounded-full border border-[#323949] bg-[#13161D]/95 text-[#F5F3EA] shadow-lg transition hover:border-[#A3F700] hover:text-[#A3F700]"
+            >
+              <X className="h-5 w-5" />
+            </button>
+            <img
+              src={lightboxImageUrl}
+              alt="Evidencia operativa ampliada"
+              className="max-h-[84dvh] max-w-[94vw] rounded-2xl border border-[#232834] bg-[#0B0D11] object-contain shadow-2xl"
+            />
+          </div>
+        </div>
       )}
 
       {/* ==================== MODAL MI PERFIL ==================== */}
