@@ -61,14 +61,23 @@ _PRESSURE_WORD_RE = re.compile(
 )
 
 
-def clean_plain_text(value: str) -> str:
-    if not value:
+def limpiarTextoPlano(texto: str) -> str:
+    if not texto:
         return ""
-    cleaned = value.replace("**", "").replace("__", "")
-    cleaned = re.sub(r"\bNo Productividad Total\b", "NPT (Tiempo No Productivo)", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"[*#_`~]+", "", texto)
+    cleaned = re.sub(
+        r"\bNo Productividad Total\b",
+        "NPT (Tiempo No Productivo)",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
     cleaned = re.sub(r"\bSOPs\b", "reglas operativas de la empresa", cleaned)
     cleaned = re.sub(r"\bSOP\b", "regla operativa de la empresa", cleaned)
     return cleaned.strip()
+
+
+def clean_plain_text(value: str) -> str:
+    return limpiarTextoPlano(value)
 
 
 def _parse_number(raw: str) -> float | None:
@@ -347,7 +356,7 @@ async def process_supervisor_input(
         "2. Actuás EXCLUSIVAMENTE como registrador y relator objetivo de los hechos cargados por el personal "
         "y de las reglas operativas de la empresa.\n"
         "3. NUNCA uses la sigla 'SOP' ni 'SOPs'; usá siempre 'reglas operativas de la empresa'.\n"
-        "4. NUNCA uses asteriscos markdown (**), ni menciones hashes SHA-256 ni costos en USD.\n"
+        "4. Respondé en texto plano limpio. PROHIBIDO usar asteriscos (**), guiones bajos (_), almohadillas (#) ni formato Markdown. Tampoco menciones hashes SHA-256 ni costos en USD.\n"
         "5. Clasificación estricta: todo evento sobre grúas, izajes, indicadores de carga, bloqueos LOTO, viento "
         "o seguridad física va en categoria 'HSE' (NUNCA 'LOGISTICA').\n"
         "6. Si el mensaje aclara un evento previo del mismo turno, devolvé `npt_minutos: 0` para no duplicar tiempos.\n"
@@ -513,7 +522,7 @@ async def answer_management_query(
         "1. PROHIBIDO dar diagnósticos técnicos, órdenes operativas, consejos ('usar con cautela') ni autorizaciones para operar equipos.\n"
         "2. Limitá tu respuesta a hechos registrados en el contexto y a las reglas operativas de la empresa. No inventes nada.\n"
         "3. Respuesta CORTA Y DIRECTA: máximo 3 a 4 líneas o viñetas concretas, sin introducciones largas ni despedidas.\n"
-        "4. NUNCA uses asteriscos markdown (**) ni la sigla 'SOP'/'SOPs' (usá 'reglas operativas de la empresa').\n"
+        "4. Respondé en texto plano limpio. PROHIBIDO usar asteriscos (**), guiones bajos (_), almohadillas (#) ni formato Markdown. Tampoco uses la sigla 'SOP'/'SOPs' (usá 'reglas operativas de la empresa').\n"
         "5. Si mencionás NPT, referilo como 'NPT (Tiempo No Productivo)' (NUNCA 'No Productividad Total')."
     )
 

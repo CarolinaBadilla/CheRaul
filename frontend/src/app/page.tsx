@@ -214,13 +214,17 @@ const HISTORICO_CHIPS = [
   "Alertas HSE registradas",
 ];
 
-function cleanDisplayText(raw: string): string {
-  return (raw || "")
-    .replace(/\*\*/g, "")
-    .replace(/__/g, "")
+function limpiarTextoPlano(texto: string): string {
+  return (texto || "")
+    .replace(/[*#_`~]+/g, "")
     .replace(/\bNo Productividad Total\b/gi, "NPT (Tiempo No Productivo)")
     .replace(/\bSOPs\b/g, "reglas operativas de la empresa")
-    .replace(/\bSOP\b/g, "regla operativa de la empresa");
+    .replace(/\bSOP\b/g, "regla operativa de la empresa")
+    .trim();
+}
+
+function cleanDisplayText(raw: string): string {
+  return limpiarTextoPlano(raw);
 }
 
 function resolveMediaUrl(url: string | null | undefined): string | null {
@@ -282,10 +286,15 @@ function getCompactRiskLabel(
   return "VERDE · Normal";
 }
 
-function buildWellWelcome(user: AuthUser, pozo: PozoOption | null): ChatMessage {
+function buildWellWelcome(
+  user: AuthUser,
+  pozo: PozoOption | null,
+  mode: ChatMode = "reporte"
+): ChatMessage {
+  const suffix = mode === "consulta" ? "relevo" : "reporte";
   if (!pozo) {
     return {
-      id: `welcome-${Date.now()}`,
+      id: `welcome-${suffix}-${Date.now()}`,
       sender: "assistant",
       author: "Che, Raúl",
       text: `Hola ${user.nombre}. Todavía no tenés un pozo asignado.`,
@@ -294,7 +303,7 @@ function buildWellWelcome(user: AuthUser, pozo: PozoOption | null): ChatMessage 
   }
   if (pozo.estado === "CERRADO") {
     return {
-      id: `welcome-${Date.now()}`,
+      id: `welcome-${suffix}-${pozo.id}`,
       sender: "assistant",
       author: "Che, Raúl",
       text: `Estás consultando el historial del pozo cerrado ${pozo.codigo}. Podés revisar la bitácora, consultar eventos o descargar el Parte PDF.`,
@@ -303,15 +312,24 @@ function buildWellWelcome(user: AuthUser, pozo: PozoOption | null): ChatMessage 
   }
   if (user.rol === "GERENCIA") {
     return {
-      id: `welcome-${Date.now()}`,
+      id: `welcome-${suffix}-${pozo.id}`,
       sender: "assistant",
       author: "Che, Raúl",
       text: `Vista ejecutiva en ${pozo.codigo} (${pozo.set_activo} · Etapa ${pozo.etapa_actual}). Consultame sobre NPT (Tiempo No Productivo), alertas o eventos del turno.`,
       timestamp: new Date().toISOString(),
     };
   }
+  if (mode === "consulta") {
+    return {
+      id: `welcome-${suffix}-${pozo.id}`,
+      sender: "assistant",
+      author: "Che, Raúl",
+      text: `Modo Relevo en ${pozo.codigo} (${pozo.set_activo} · Etapa ${pozo.etapa_actual}). Preguntame por texto o voz qué pasó en la guardia, alertas abiertas o pendientes.`,
+      timestamp: new Date().toISOString(),
+    };
+  }
   return {
-    id: `welcome-${Date.now()}`,
+    id: `welcome-${suffix}-${pozo.id}`,
     sender: "assistant",
     author: "Che, Raúl",
     text: `Conectado a ${pozo.codigo} (${pozo.set_activo} · Etapa ${pozo.etapa_actual}). Cargá novedades por texto, voz o foto, o cambiá a Relevo para consultar la guardia.`,
@@ -356,16 +374,17 @@ export default function HomePage() {
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  // Chat state
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  // Chat state: historiales independientes por pozo para "Reportar" y "Relevo"
+  const [mensajesReportar, setMensajesReportar] = useState<Record<number, ChatMessage[]>>({});
+  const [mensajesRelevo, setMensajesRelevo] = useState<Record<number, ChatMessage[]>>({});
   const [inputText, setInputText] = useState("");
   const [pendingPhotoUrl, setPendingPhotoUrl] = useState<string | null>(null);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [sendingChat, setSendingChat] = useState(false);
   const [queueVersion, setQueueVersion] = useState(0);
 
-  // Text-to-Speech ("Voz de Raúl") & avisos de audio
-  const [voiceEnabled, setVoiceEnabled] = useState(false);
+  // Text-to-Speech ("Voz de Raúl") encendida por defecto & avisos de audio
+  const [vozActiva, setVozActiva] = useState(true);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [loadingTtsMessageId, setLoadingTtsMessageId] = useState<string | null>(null);
   const [audioNotice, setAudioNotice] = useState<string | null>(null);
@@ -449,8 +468,36 @@ export default function HomePage() {
     };
   }, [stopPlayback]);
 
+  const waitForSpeechVoices = useCallback((): Promise<SpeechSynthesisVoice[]> => {
+    return new Promise((resolve) => {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        resolve([]);
+        return;
+      }
+      const existing = window.speechSynthesis.getVoices();
+      if (existing.length > 0) {
+        resolve(existing);
+        return;
+      }
+
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        window.speechSynthesis.onvoiceschanged = null;
+        resolve(window.speechSynthesis.getVoices());
+      };
+
+      const timeoutId = window.setTimeout(finish, 1200);
+      window.speechSynthesis.onvoiceschanged = () => {
+        window.clearTimeout(timeoutId);
+        finish();
+      };
+    });
+  }, []);
+
   const speakWithBrowserFallback = useCallback(
-    (msgId: string, text: string, reqId: number) => {
+    async (msgId: string, text: string, reqId: number) => {
       if (ttsRequestIdRef.current !== reqId) return;
       if (typeof window === "undefined" || !("speechSynthesis" in window)) {
         setLoadingTtsMessageId(null);
@@ -458,12 +505,22 @@ export default function HomePage() {
         return;
       }
 
+      const textoLimpio = limpiarTextoPlano(text);
+      if (!textoLimpio) {
+        setLoadingTtsMessageId(null);
+        setSpeakingMessageId(null);
+        return;
+      }
+
       try {
+        const voices = await waitForSpeechVoices();
+        if (ttsRequestIdRef.current !== reqId) return;
+
         window.speechSynthesis.cancel();
-        const utterance = new SpeechSynthesisUtterance(text);
+        const utterance = new SpeechSynthesisUtterance(textoLimpio);
         utterance.lang = "es-AR";
         utterance.rate = 1.0;
-        utterance.pitch = 0.92;
+        utterance.pitch = 0.88;
 
         const normalizeName = (value: string) =>
           value
@@ -474,8 +531,8 @@ export default function HomePage() {
         const maleKeywords = [
           "tomas",
           "alvaro",
-          "pablo",
           "jorge",
+          "pablo",
           "diego",
           "raul",
           "male",
@@ -483,13 +540,17 @@ export default function HomePage() {
         ];
         const preferredLangs = ["es-ar", "es-es", "es-mx", "es-419"];
 
-        const voices = window.speechSynthesis.getVoices();
         const spanishVoices = voices.filter((v) => {
           const lang = v.lang.toLowerCase();
           return preferredLangs.includes(lang) || lang.startsWith("es");
         });
 
         const maleSpanishVoices = spanishVoices.filter((v) => {
+          const norm = normalizeName(v.name);
+          return maleKeywords.some((kw) => norm.includes(kw));
+        });
+
+        const maleAnyVoices = voices.filter((v) => {
           const norm = normalizeName(v.name);
           return maleKeywords.some((kw) => norm.includes(kw));
         });
@@ -504,7 +565,8 @@ export default function HomePage() {
 
         const preferred =
           pickByLocalePriority(maleSpanishVoices) ||
-          pickByLocalePriority(spanishVoices);
+          pickByLocalePriority(spanishVoices) ||
+          maleAnyVoices[0];
         if (preferred) {
           utterance.voice = preferred;
           utterance.lang = preferred.lang || "es-AR";
@@ -529,24 +591,24 @@ export default function HomePage() {
         setSpeakingMessageId(null);
       }
     },
-    []
+    [waitForSpeechVoices]
   );
 
-  const speakMessage = useCallback(
+  const reproducirVoz = useCallback(
     async (msgId: string, rawText: string) => {
       if (speakingMessageId === msgId || loadingTtsMessageId === msgId) {
         stopPlayback();
         return;
       }
 
-      const cleaned = cleanDisplayText(rawText).trim();
-      if (!cleaned) return;
+      const textoLimpio = limpiarTextoPlano(rawText);
+      if (!textoLimpio) return;
 
       stopPlayback();
       const reqId = ++ttsRequestIdRef.current;
 
       if (!auth?.token) {
-        speakWithBrowserFallback(msgId, cleaned, reqId);
+        void speakWithBrowserFallback(msgId, textoLimpio, reqId);
         return;
       }
 
@@ -558,21 +620,21 @@ export default function HomePage() {
             "Content-Type": "application/json",
             ...authHeaders(auth.token),
           },
-          body: JSON.stringify({ text: cleaned }),
+          body: JSON.stringify({ text: textoLimpio }),
         });
 
         if (ttsRequestIdRef.current !== reqId) return;
 
         const contentType = (resp.headers.get("content-type") || "").toLowerCase();
         if (!resp.ok || !contentType.startsWith("audio/")) {
-          speakWithBrowserFallback(msgId, cleaned, reqId);
+          void speakWithBrowserFallback(msgId, textoLimpio, reqId);
           return;
         }
 
         const blob = await resp.blob();
         if (ttsRequestIdRef.current !== reqId || blob.size === 0) {
           if (ttsRequestIdRef.current === reqId) {
-            speakWithBrowserFallback(msgId, cleaned, reqId);
+            void speakWithBrowserFallback(msgId, textoLimpio, reqId);
           }
           return;
         }
@@ -594,7 +656,7 @@ export default function HomePage() {
               audioUrlRef.current = null;
             }
             audioRef.current = null;
-            speakWithBrowserFallback(msgId, cleaned, reqId);
+            void speakWithBrowserFallback(msgId, textoLimpio, reqId);
           }
         };
 
@@ -608,7 +670,7 @@ export default function HomePage() {
             audioUrlRef.current = null;
           }
           audioRef.current = null;
-          speakWithBrowserFallback(msgId, cleaned, reqId);
+          void speakWithBrowserFallback(msgId, textoLimpio, reqId);
         }
       }
     },
@@ -623,7 +685,7 @@ export default function HomePage() {
   );
 
   const toggleVoiceMode = () => {
-    setVoiceEnabled((prev) => {
+    setVozActiva((prev) => {
       const next = !prev;
       if (!next) {
         stopPlayback();
@@ -718,6 +780,45 @@ export default function HomePage() {
     [authHeaders, fetchAdminOverview, fetchDashboard]
   );
 
+  const ensureWellThreads = useCallback(
+    (user: AuthUser, pozo: PozoOption | null) => {
+      if (!pozo) return;
+      setMensajesReportar((prev) =>
+        prev[pozo.id] && prev[pozo.id].length > 0
+          ? prev
+          : { ...prev, [pozo.id]: [buildWellWelcome(user, pozo, "reporte")] }
+      );
+      setMensajesRelevo((prev) =>
+        prev[pozo.id] && prev[pozo.id].length > 0
+          ? prev
+          : { ...prev, [pozo.id]: [buildWellWelcome(user, pozo, "consulta")] }
+      );
+    },
+    []
+  );
+
+  const updateWellMessages = useCallback(
+    (
+      pozo: PozoOption,
+      user: AuthUser,
+      mode: ChatMode,
+      updater: (prev: ChatMessage[]) => ChatMessage[]
+    ) => {
+      const setter = mode === "consulta" ? setMensajesRelevo : setMensajesReportar;
+      setter((prevMap) => {
+        const current =
+          prevMap[pozo.id] && prevMap[pozo.id].length > 0
+            ? prevMap[pozo.id]
+            : [buildWellWelcome(user, pozo, mode)];
+        return {
+          ...prevMap,
+          [pozo.id]: updater(current),
+        };
+      });
+    },
+    []
+  );
+
   useEffect(() => {
     try {
       const saved = window.localStorage.getItem(AUTH_STORAGE_KEY);
@@ -732,7 +833,8 @@ export default function HomePage() {
             parsed.pozosDisponibles[0] ??
             null;
           setChatMode(currentWell?.solo_lectura ? "consulta" : "reporte");
-          setMessages([buildWellWelcome(parsed.usuario, currentWell)]);
+          setVozActiva(true);
+          ensureWellThreads(parsed.usuario, currentWell);
           void refreshAuthAndPozos(parsed.token, parsed.pozoActivoId);
         }
       }
@@ -741,11 +843,7 @@ export default function HomePage() {
     } finally {
       setHydrated(true);
     }
-  }, [refreshAuthAndPozos]);
-
-  useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, pendingConfirmation]);
+  }, [ensureWellThreads, refreshAuthAndPozos]);
 
   const activePozo: PozoOption | null =
     dashboard?.pozo ??
@@ -758,6 +856,22 @@ export default function HomePage() {
   const isHse = auth?.usuario.rol === "HSE";
   const isSupervisor = auth?.usuario.rol === "SUPERVISOR";
   const isReadOnlyWell = Boolean(activePozo?.solo_lectura || isGerencia);
+  const activeChatMode: ChatMode = isReadOnlyWell ? "consulta" : chatMode;
+
+  const visibleMessages: ChatMessage[] = (() => {
+    if (!auth) return [];
+    if (!activePozo) {
+      return [buildWellWelcome(auth.usuario, null, activeChatMode)];
+    }
+    const map = activeChatMode === "consulta" ? mensajesRelevo : mensajesReportar;
+    const stored = map[activePozo.id];
+    if (stored && stored.length > 0) return stored;
+    return [buildWellWelcome(auth.usuario, activePozo, activeChatMode)];
+  })();
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [visibleMessages, activeChatMode, pendingConfirmation]);
 
   const handleSelectWell = async (pozo: PozoOption, switchToDetail = true) => {
     if (!auth) return;
@@ -783,7 +897,7 @@ export default function HomePage() {
     };
     window.localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(updated));
     setAuth(updated);
-    setMessages([buildWellWelcome(auth.usuario, pozo)]);
+    ensureWellThreads(auth.usuario, pozo);
     await fetchDashboard(auth.token, pozo.id);
   };
 
@@ -833,7 +947,17 @@ export default function HomePage() {
       setActiveTab("chat");
       setDraftEvent(null);
       setPendingConfirmation(null);
-      setMessages([buildWellWelcome(data.usuario, defaultWell)]);
+      setVozActiva(true);
+      setMensajesReportar(
+        defaultWell
+          ? { [defaultWell.id]: [buildWellWelcome(data.usuario, defaultWell, "reporte")] }
+          : {}
+      );
+      setMensajesRelevo(
+        defaultWell
+          ? { [defaultWell.id]: [buildWellWelcome(data.usuario, defaultWell, "consulta")] }
+          : {}
+      );
       setStatusBanner(null);
 
       if (defaultWell) {
@@ -856,11 +980,12 @@ export default function HomePage() {
     setDashboard(null);
     setAdminOverview(null);
     setSelectedPozoId(null);
-    setMessages([]);
+    setMensajesReportar({});
+    setMensajesRelevo({});
     setDraftEvent(null);
     setPendingConfirmation(null);
     setPendingPhotoUrl(null);
-    setVoiceEnabled(false);
+    setVozActiva(true);
     setStatusBanner(null);
     setWellDropdownOpen(false);
     setMobileMenuOpen(false);
@@ -974,15 +1099,19 @@ export default function HomePage() {
       }
 
       setStatusBanner("Escenario Vaca Muerta reiniciado correctamente.");
-      setMessages([
-        {
-          id: `seed-${Date.now()}`,
-          sender: "system",
-          author: "Inicio de Turno",
-          text: `Turno reiniciado con ${result.pozos_cargados} pozos y reglas operativas cargadas.`,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
+      const seedNotice: ChatMessage = {
+        id: `seed-${Date.now()}`,
+        sender: "system",
+        author: "Inicio de Turno",
+        text: `Turno reiniciado con ${result.pozos_cargados} pozos y reglas operativas cargadas.`,
+        timestamp: new Date().toISOString(),
+      };
+      setMensajesReportar(defaultWell ? { [defaultWell.id]: [seedNotice] } : {});
+      setMensajesRelevo(
+        defaultWell
+          ? { [defaultWell.id]: [buildWellWelcome(updated.usuario, defaultWell, "consulta")] }
+          : {}
+      );
     } catch {
       setStatusBanner("Error al reiniciar la demo.");
     } finally {
@@ -1072,16 +1201,18 @@ export default function HomePage() {
       setPendingConfirmation(null);
       setDraftEvent(null);
 
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `saved-${Date.now()}`,
-          sender: "system",
-          author: "Bitácora",
-          text: `Evento confirmado y guardado en ${data.evento.categoria} (${data.evento.estado}).`,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
+      if (activePozo) {
+        updateWellMessages(activePozo, auth.usuario, "reporte", (prev) => [
+          ...prev,
+          {
+            id: `saved-${Date.now()}`,
+            sender: "system",
+            author: "Bitácora",
+            text: `Evento confirmado y guardado en ${data.evento.categoria} (${data.evento.estado}).`,
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+      }
 
       await fetchDashboard(auth.token, pendingConfirmation.pozo_id);
       if (isGerencia) {
@@ -1099,16 +1230,18 @@ export default function HomePage() {
         setQueueVersion((v) => v + 1);
         setPendingConfirmation(null);
         setDraftEvent(null);
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `queued-confirm-${Date.now()}`,
-            sender: "system",
-            author: "Cola Local",
-            text: "Sin señal. El evento confirmado quedó en cola local para guardarse automáticamente.",
-            timestamp: new Date().toISOString(),
-          },
-        ]);
+        if (activePozo) {
+          updateWellMessages(activePozo, auth.usuario, "reporte", (prev) => [
+            ...prev,
+            {
+              id: `queued-confirm-${Date.now()}`,
+              sender: "system",
+              author: "Cola Local",
+              text: "Sin señal. El evento confirmado quedó en cola local para guardarse automáticamente.",
+              timestamp: new Date().toISOString(),
+            },
+          ]);
+        }
       } else {
         setStatusBanner(
           err instanceof Error ? err.message : "Error al confirmar y guardar el evento."
@@ -1122,16 +1255,18 @@ export default function HomePage() {
   const handleDiscardPendingEvent = () => {
     setPendingConfirmation(null);
     setDraftEvent(null);
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: `discard-${Date.now()}`,
-        sender: "system",
-        author: "Registro descartado",
-        text: "El borrador fue descartado y no se guardó en la Bitácora.",
-        timestamp: new Date().toISOString(),
-      },
-    ]);
+    if (auth && activePozo) {
+      updateWellMessages(activePozo, auth.usuario, "reporte", (prev) => [
+        ...prev,
+        {
+          id: `discard-${Date.now()}`,
+          sender: "system",
+          author: "Registro descartado",
+          text: "El borrador fue descartado y no se guardó en la Bitácora.",
+          timestamp: new Date().toISOString(),
+        },
+      ]);
+    }
   };
 
   const sendChatPayload = async (
@@ -1144,6 +1279,8 @@ export default function HomePage() {
     const trimmed = textValue.trim();
     if (!trimmed && !audioB64) return;
 
+    const targetPozo = activePozo;
+    const targetUser = auth.usuario;
     const effectiveMode: ChatMode = isReadOnlyWell
       ? "consulta"
       : overrideMode ?? chatMode;
@@ -1154,20 +1291,15 @@ export default function HomePage() {
 
     setAudioNotice(null);
     const sentViaMic = Boolean(audioB64);
-    if (sentViaMic && effectiveMode === "reporte") {
-      setVoiceEnabled(true);
-    }
-    const shouldAutoSpeak =
-      effectiveMode === "consulta" ? voiceEnabled : sentViaMic || voiceEnabled;
 
     const attachedPhoto = effectiveMode === "reporte" ? pendingPhotoUrl : null;
     const userMsgId = `user-${Date.now()}`;
     const userMsg: ChatMessage = {
       id: userMsgId,
       sender: "user",
-      author: auth.usuario.nombre,
+      author: targetUser.nombre,
       text:
-        trimmed ||
+        limpiarTextoPlano(trimmed) ||
         (effectiveMode === "consulta"
           ? "🎙️ Consulta de voz enviada"
           : "🎙️ Reporte de voz enviado"),
@@ -1175,7 +1307,7 @@ export default function HomePage() {
       timestamp: new Date().toISOString(),
     };
 
-    setMessages((prev) => [...prev, userMsg]);
+    updateWellMessages(targetPozo, targetUser, effectiveMode, (prev) => [...prev, userMsg]);
     setInputText("");
     setPendingPhotoUrl(null);
     if (effectiveMode === "reporte") {
@@ -1185,7 +1317,7 @@ export default function HomePage() {
     // Separación estricta: consultas de Relevo NUNCA van a la cola offline
     if (typeof navigator !== "undefined" && !navigator.onLine) {
       if (effectiveMode === "consulta") {
-        setMessages((prev) => [
+        updateWellMessages(targetPozo, targetUser, effectiveMode, (prev) => [
           ...prev,
           {
             id: `offline-query-${Date.now()}`,
@@ -1199,13 +1331,13 @@ export default function HomePage() {
       }
 
       enqueueOfflineMessage({
-        pozo_id: activePozo.id,
-        turno_id: activePozo.turno_id,
+        pozo_id: targetPozo.id,
+        turno_id: targetPozo.turno_id,
         texto: trimmed || "Reporte de voz sin señal",
         foto_url: attachedPhoto,
       });
       setQueueVersion((v) => v + 1);
-      setMessages((prev) => [
+      updateWellMessages(targetPozo, targetUser, effectiveMode, (prev) => [
         ...prev,
         {
           id: `queued-${Date.now()}`,
@@ -1235,8 +1367,8 @@ export default function HomePage() {
           ...authHeaders(auth.token),
         },
         body: JSON.stringify({
-          pozo_id: activePozo.id,
-          turno_id: activePozo.turno_id,
+          pozo_id: targetPozo.id,
+          turno_id: targetPozo.turno_id,
           modo: apiModo,
           texto: trimmed,
           audio_b64: audioB64,
@@ -1253,17 +1385,19 @@ export default function HomePage() {
         const err = await resp.json().catch(() => ({ detail: "Acción no permitida." }));
         if (sentViaMic && resp.status === 400) {
           // Audio vacío o sin voz clara: quitar burbuja optimista y mostrar aviso discreto sin crear tarjetas
-          setMessages((prev) => prev.filter((m) => m.id !== userMsgId));
-          showAudioNotice(cleanDisplayText(err.detail || "No se detectó voz clara en el audio"));
+          updateWellMessages(targetPozo, targetUser, effectiveMode, (prev) =>
+            prev.filter((m) => m.id !== userMsgId)
+          );
+          showAudioNotice(limpiarTextoPlano(err.detail || "No se detectó voz clara en el audio"));
           return;
         }
-        setMessages((prev) => [
+        updateWellMessages(targetPozo, targetUser, effectiveMode, (prev) => [
           ...prev,
           {
             id: `err-${Date.now()}`,
             sender: "system",
             author: "Sistema",
-            text: cleanDisplayText(err.detail || "No se pudo procesar el mensaje."),
+            text: limpiarTextoPlano(err.detail || "No se pudo procesar el mensaje."),
             timestamp: new Date().toISOString(),
           },
         ]);
@@ -1273,8 +1407,8 @@ export default function HomePage() {
       const data = await resp.json();
 
       if (sentViaMic && typeof data.transcripcion === "string" && data.transcripcion.trim()) {
-        const transcribedText = cleanDisplayText(data.transcripcion);
-        setMessages((prev) =>
+        const transcribedText = limpiarTextoPlano(data.transcripcion);
+        updateWellMessages(targetPozo, targetUser, effectiveMode, (prev) =>
           prev.map((m) =>
             m.id === userMsgId ? { ...m, text: `🎙️ ${transcribedText}` } : m
           )
@@ -1282,21 +1416,21 @@ export default function HomePage() {
       }
 
       const aiMsgId = `ai-${Date.now()}`;
-      const aiText = cleanDisplayText(data.respuesta_chat || "");
+      const respuestaLimpia = limpiarTextoPlano(data.respuesta_chat || "");
 
-      setMessages((prev) => [
+      updateWellMessages(targetPozo, targetUser, effectiveMode, (prev) => [
         ...prev,
         {
           id: aiMsgId,
           sender: "assistant",
           author: "Che, Raúl",
-          text: aiText,
+          text: respuestaLimpia,
           timestamp: new Date().toISOString(),
         },
       ]);
 
-      if (shouldAutoSpeak && aiText) {
-        void speakMessage(aiMsgId, aiText);
+      if (vozActiva && respuestaLimpia) {
+        void reproducirVoz(aiMsgId, respuestaLimpia);
       }
 
       if (effectiveMode === "reporte") {
@@ -1310,7 +1444,7 @@ export default function HomePage() {
       }
     } catch {
       if (effectiveMode === "consulta") {
-        setMessages((prev) => [
+        updateWellMessages(targetPozo, targetUser, effectiveMode, (prev) => [
           ...prev,
           {
             id: `err-query-${Date.now()}`,
@@ -1322,13 +1456,13 @@ export default function HomePage() {
         ]);
       } else {
         enqueueOfflineMessage({
-          pozo_id: activePozo.id,
-          turno_id: activePozo.turno_id,
+          pozo_id: targetPozo.id,
+          turno_id: targetPozo.turno_id,
           texto: trimmed || "Reporte de voz sin señal",
           foto_url: attachedPhoto,
         });
         setQueueVersion((v) => v + 1);
-        setMessages((prev) => [
+        updateWellMessages(targetPozo, targetUser, effectiveMode, (prev) => [
           ...prev,
           {
             id: `queued-${Date.now()}`,
@@ -2428,19 +2562,19 @@ export default function HomePage() {
                 <button
                   type="button"
                   onClick={toggleVoiceMode}
-                  aria-pressed={voiceEnabled}
+                  aria-pressed={vozActiva}
                   title={
-                    voiceEnabled
+                    vozActiva
                       ? "Voz de Raúl activada (clic para silenciar)"
                       : "Activar respuesta por voz de Raúl"
                   }
                   className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-sm font-bold transition ${
-                    voiceEnabled
+                    vozActiva
                       ? "border-[#A3F700]/60 bg-[#A3F700]/15 text-[#A3F700]"
                       : "border-[#232834] bg-[#0B0D11] text-[#9CA3AF] hover:text-[#F5F3EA]"
                   }`}
                 >
-                  {voiceEnabled ? (
+                  {vozActiva ? (
                     <Volume2 className="h-4 w-4" />
                   ) : (
                     <VolumeX className="h-4 w-4" />
@@ -2559,14 +2693,14 @@ export default function HomePage() {
 
             {/* Historial de Mensajes + Tarjeta de Confirmación Humana */}
             <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-3.5 md:p-4">
-              {messages.map((msg) => {
+              {visibleMessages.map((msg) => {
                 if (msg.sender === "system") {
                   return (
                     <div key={msg.id} className="flex justify-center">
                       <div className="max-w-[94%] rounded-xl border border-[#232834] bg-[#0B0D11] px-3.5 py-2 text-center text-sm text-[#9CA3AF]">
                         <span className="font-bold text-[#F5F3EA]">{msg.author}</span>
                         <span className="mx-1.5">·</span>
-                        <span>{cleanDisplayText(msg.text)}</span>
+                        <span>{limpiarTextoPlano(msg.text)}</span>
                       </div>
                     </div>
                   );
@@ -2604,7 +2738,7 @@ export default function HomePage() {
                           {!isUser && (
                             <button
                               type="button"
-                              onClick={() => void speakMessage(msg.id, msg.text)}
+                              onClick={() => void reproducirVoz(msg.id, msg.text)}
                               aria-label={
                                 speakingMessageId === msg.id || loadingTtsMessageId === msg.id
                                   ? "Detener audio de Che, Raúl"
@@ -2635,7 +2769,7 @@ export default function HomePage() {
                         </div>
                       </div>
 
-                      <p className="whitespace-pre-wrap">{cleanDisplayText(msg.text)}</p>
+                      <p className="whitespace-pre-wrap">{limpiarTextoPlano(msg.text)}</p>
 
                       {msg.fotoUrl && (
                         <a
@@ -2656,8 +2790,8 @@ export default function HomePage() {
                 );
               })}
 
-              {/* Tarjeta de Confirmación Humana antes de guardar en PostgreSQL / Bitácora */}
-              {pendingConfirmation && (
+              {/* Tarjeta de Confirmación Humana antes de guardar en PostgreSQL / Bitácora (solo en Reportar) */}
+              {activeChatMode === "reporte" && pendingConfirmation && (
                 <div className="rounded-2xl border border-[#A3F700]/50 bg-[#1A1E28] p-4 shadow-lg">
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[#232834] pb-2.5">
                     <span className="text-sm font-extrabold uppercase tracking-wide text-[#A3F700]">

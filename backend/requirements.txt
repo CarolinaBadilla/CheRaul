@@ -8,3 +8,4 @@ python-multipart
 pydantic
 pillow
 reportlab
+edge-tts

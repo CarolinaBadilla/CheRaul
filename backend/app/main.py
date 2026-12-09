@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import logging
 import os
 import re
 import unicodedata
@@ -28,6 +29,7 @@ from app.ai_service import (
     apply_deterministic_rules,
     clean_plain_text,
     get_embedding,
+    limpiarTextoPlano,
     process_supervisor_input,
     transcribe_audio,
 )
@@ -47,6 +49,7 @@ from app.security import (
 )
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
+logger = logging.getLogger(__name__)
 NPT_USD_PER_MIN = 85
 ART_TZ = timezone(timedelta(hours=-3))
 HSE_WARNING_KEYWORDS = ("suspensión", "suspension", "viento", "58 km/h", "barro")
@@ -233,17 +236,28 @@ class TTSRequest(BaseModel):
 
 
 def _prepare_tts_text(raw: str, max_chars: int = 500) -> str:
-    cleaned = sanitize_pii(clean_plain_text(raw or ""))
+    cleaned = sanitize_pii(limpiarTextoPlano(raw or ""))
     # Eliminar hashes SHA-256 explícitos o cadenas hexadecimales largas
     cleaned = re.sub(r"\bSHA-?256\s*[:#-]?\s*[0-9a-fA-F]{8,64}\b", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"#?[0-9a-fA-F]{16,64}\b", "", cleaned)
     # Limpiar símbolos markdown y caracteres ruidosos para lectura en voz alta
-    cleaned = re.sub(r"[*#`_~>]+", " ", cleaned)
+    cleaned = re.sub(r"[*#_`~>]+", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if len(cleaned) > max_chars:
         truncated = cleaned[:max_chars].rsplit(" ", 1)[0].strip()
         cleaned = truncated if len(truncated) >= max_chars // 2 else cleaned[:max_chars].strip()
     return cleaned
+
+
+async def _synthesize_edge_tts(text: str, voice: str = "es-AR-TomasNeural") -> bytes:
+    import edge_tts
+
+    communicate = edge_tts.Communicate(text, voice)
+    audio_chunks = bytearray()
+    async for chunk in communicate.stream():
+        if chunk.get("type") == "audio" and chunk.get("data"):
+            audio_chunks.extend(chunk["data"])
+    return bytes(audio_chunks)
 
 
 def _normalize_category(value: str) -> str:
@@ -1004,8 +1018,8 @@ async def _process_chat_request(
             "rol": user.rol.lower(),
             "modo": "consulta",
             "estado_flujo": "respuesta",
-            "transcripcion": transcripcion,
-            "respuesta_chat": answer,
+            "transcripcion": limpiarTextoPlano(transcripcion) if transcripcion else None,
+            "respuesta_chat": limpiarTextoPlano(answer),
             "draft_event": None,
             "pendiente_confirmacion": None,
             "evento": None,
@@ -1038,22 +1052,25 @@ async def _process_chat_request(
         "pozo_id": pozo.id,
         "turno_id": turno.id,
         "categoria": ai_result["categoria"],
-        "equipo": ai_result["equipo"],
+        "equipo": limpiarTextoPlano(ai_result["equipo"]) or "Por confirmar",
         "estado": ai_result["estado"],
         "npt_minutos": ai_result["npt_minutos"],
-        "resumen_tecnico": ai_result["resumen_tecnico"],
-        "mensaje_original": ai_result["mensaje_original"],
+        "resumen_tecnico": limpiarTextoPlano(ai_result["resumen_tecnico"]),
+        "mensaje_original": limpiarTextoPlano(ai_result["mensaje_original"]),
         "foto_url": attached_photo,
         "alerta": ai_result["alerta"],
     }
+
+    respuesta_limpia = limpiarTextoPlano(ai_result["respuesta_chat"])
+    transcripcion_limpia = limpiarTextoPlano(transcripcion) if transcripcion else None
 
     if ai_result["necesita_aclaracion"]:
         return {
             "rol": "supervisor",
             "modo": "reporte",
             "estado_flujo": "repregunta",
-            "transcripcion": transcripcion,
-            "respuesta_chat": ai_result["respuesta_chat"],
+            "transcripcion": transcripcion_limpia,
+            "respuesta_chat": respuesta_limpia,
             "draft_event": {**structured_payload, "ya_repregunto": True},
             "pendiente_confirmacion": None,
             "evento": None,
@@ -1064,8 +1081,8 @@ async def _process_chat_request(
         "rol": "supervisor",
         "modo": "reporte",
         "estado_flujo": "pendiente_confirmacion",
-        "transcripcion": transcripcion,
-        "respuesta_chat": ai_result["respuesta_chat"],
+        "transcripcion": transcripcion_limpia,
+        "respuesta_chat": respuesta_limpia,
         "draft_event": None,
         "pendiente_confirmacion": structured_payload,
         "evento": None,
@@ -2131,44 +2148,62 @@ async def synthesize_speech(
         raise HTTPException(status_code=400, detail="No hay texto válido para sintetizar.")
 
     api_key = os.getenv("OPENROUTER_API_KEY", "").strip() or settings.OPENROUTER_API_KEY
-    if not api_key:
-        raise HTTPException(
-            status_code=503,
-            detail="Servicio de síntesis de voz no configurado.",
-        )
-
     tts_model = os.getenv("TTS_MODEL", "").strip() or settings.TTS_MODEL
     tts_voice = os.getenv("TTS_VOICE", "").strip() or settings.TTS_VOICE or "Charon"
     tts_url = f"{settings.OPENROUTER_BASE_URL}/audio/speech"
 
-    try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                tts_url,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                    "HTTP-Referer": "https://cheraul.local",
-                    "X-Title": "Che Raul Vaca Muerta Ops",
-                },
-                json={
-                    "model": tts_model,
-                    "input": texto_limpio,
-                    "voice": tts_voice or "Charon",
-                    "response_format": "mp3",
-                },
+    if api_key:
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(
+                    tts_url,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                        "HTTP-Referer": "https://cheraul.local",
+                        "X-Title": "Che Raul Vaca Muerta Ops",
+                    },
+                    json={
+                        "model": tts_model,
+                        "input": texto_limpio,
+                        "voice": tts_voice or "Charon",
+                        "response_format": "mp3",
+                    },
+                )
+            content_type = (resp.headers.get("content-type") or "").lower()
+            if resp.status_code == 200 and content_type.startswith("audio/") and resp.content:
+                return Response(content=resp.content, media_type="audio/mpeg")
+
+            err_body = resp.text[:500] if resp.text else "<sin cuerpo>"
+            err_msg = (
+                f"[TTS OpenRouter ERROR] status={resp.status_code} "
+                f"content_type={content_type!r} body={err_body}"
             )
-    except httpx.HTTPError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="Servicio de síntesis de voz temporalmente no disponible.",
-        ) from exc
+            logger.error(err_msg)
+            print(err_msg, flush=True)
+        except Exception as exc:
+            err_msg = f"[TTS OpenRouter EXCEPTION] {type(exc).__name__}: {exc}"
+            logger.error(err_msg)
+            print(err_msg, flush=True)
+    else:
+        warn_msg = "[TTS OpenRouter] OPENROUTER_API_KEY vacía; pasando a respaldo edge-tts."
+        logger.warning(warn_msg)
+        print(warn_msg, flush=True)
 
-    content_type = (resp.headers.get("content-type") or "").lower()
-    if resp.status_code != 200 or not content_type.startswith("audio/") or not resp.content:
-        raise HTTPException(
-            status_code=503,
-            detail="El proveedor de voz no devolvió un audio válido.",
-        )
+    # Respaldo inmediato en backend con voz masculina argentina (es-AR-TomasNeural)
+    try:
+        edge_audio = await _synthesize_edge_tts(texto_limpio, "es-AR-TomasNeural")
+        if edge_audio:
+            return Response(content=edge_audio, media_type="audio/mpeg")
+        err_msg = "[TTS edge-tts ERROR] Audio vacío devuelto por es-AR-TomasNeural."
+        logger.error(err_msg)
+        print(err_msg, flush=True)
+    except Exception as exc:
+        err_msg = f"[TTS edge-tts EXCEPTION] {type(exc).__name__}: {exc}"
+        logger.error(err_msg)
+        print(err_msg, flush=True)
 
-    return Response(content=resp.content, media_type="audio/mpeg")
+    raise HTTPException(
+        status_code=503,
+        detail="Servicio de síntesis de voz temporalmente no disponible.",
+    )
