@@ -44,6 +44,12 @@ async def init_db() -> None:
             text("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS dni VARCHAR(32);")
         )
         await conn.execute(
+            text(
+                "ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS activo BOOLEAN "
+                "NOT NULL DEFAULT TRUE;"
+            )
+        )
+        await conn.execute(
             text("ALTER TABLE eventos ADD COLUMN IF NOT EXISTS equipo VARCHAR(120);")
         )
         await conn.execute(

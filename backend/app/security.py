@@ -316,6 +316,9 @@ async def get_current_user(
         if not usuario or usuario.legajo != payload.get("legajo"):
             log_security_event("auth_user_mismatch", ip=client_ip, path=request.url.path)
             raise HTTPException(status_code=401, detail="Usuario no válido o sesión reiniciada.")
+        if not getattr(usuario, "activo", True):
+            log_security_event("auth_user_inactive", ip=client_ip, legajo=usuario.legajo)
+            raise HTTPException(status_code=401, detail="Tu cuenta se encuentra desactivada.")
         return usuario
 
     if x_user_legajo and x_user_pin:
@@ -323,7 +326,11 @@ async def get_current_user(
         login_rate_limiter.check_blocked(client_ip, legajo_norm)
         res = await db.execute(select(Usuario).where(Usuario.legajo == legajo_norm))
         usuario = res.scalar_one_or_none()
-        if usuario and verify_pin_hash(x_user_pin, usuario.legajo, usuario.pin_hash):
+        if (
+            usuario
+            and getattr(usuario, "activo", True)
+            and verify_pin_hash(x_user_pin, usuario.legajo, usuario.pin_hash)
+        ):
             login_rate_limiter.reset(client_ip, legajo_norm)
             if needs_pin_rehash(usuario.pin_hash):
                 usuario.pin_hash = hash_pin(x_user_pin, usuario.legajo)
@@ -350,6 +357,25 @@ def require_gerencia(
         raise HTTPException(
             status_code=403,
             detail="Acción restringida exclusivamente al rol GERENCIA.",
+        )
+    return user
+
+
+def require_admin(
+    request: Request,
+    user: Usuario = Depends(get_current_user),
+) -> Usuario:
+    if user.rol != "ADMIN":
+        log_security_event(
+            "rbac_forbidden_admin",
+            ip=get_client_ip(request),
+            legajo=user.legajo,
+            rol=user.rol,
+            path=request.url.path,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Acción restringida exclusivamente al rol ADMIN.",
         )
     return user
 

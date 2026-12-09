@@ -1,6 +1,7 @@
 "use client";
 
 import { ChangeEvent, FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   Archive,
@@ -24,7 +25,9 @@ import {
   MoreVertical,
   Pencil,
   Plus,
+  QrCode,
   Send,
+  Shield,
   ShieldCheck,
   Sparkles,
   Square,
@@ -35,11 +38,14 @@ import {
   Volume2,
   VolumeX,
   Wind,
+  Wrench,
   X,
 } from "lucide-react";
 
+import AdminUsersPanel from "@/components/AdminUsersPanel";
 import AudioRecorder from "@/components/AudioRecorder";
 import BrandLogo, { BrandIsotype } from "@/components/BrandLogo";
+import EquiposSection from "@/components/EquiposSection";
 import OfflineQueueBanner, {
   OFFLINE_QUEUE_KEY,
   enqueueOfflineMessage,
@@ -47,8 +53,9 @@ import OfflineQueueBanner, {
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 const AUTH_STORAGE_KEY = "cheraul_auth_v2";
+const POST_LOGIN_REDIRECT_KEY = "cheraul_post_login_redirect";
 
-type UserRole = "SUPERVISOR" | "HSE" | "GERENCIA";
+type UserRole = "SUPERVISOR" | "HSE" | "MANTENIMIENTO" | "GERENCIA" | "ADMIN";
 type AxisCategory = "ENERGIA" | "LOGISTICA" | "HSE";
 type MobileTab = "chat" | "alertas" | "bitacora" | "iot" | "hse";
 type ChatMode = "reporte" | "consulta";
@@ -339,6 +346,7 @@ function buildWellWelcome(
 }
 
 export default function HomePage() {
+  const router = useRouter();
   const [hydrated, setHydrated] = useState(false);
   const [auth, setAuth] = useState<StoredAuth | null>(null);
 
@@ -356,6 +364,8 @@ export default function HomePage() {
   const [mobileCrewExpanded, setMobileCrewExpanded] = useState(false);
   const [gerenciaView, setGerenciaView] = useState<"panel" | "detalle">("panel");
   const [gerenciaTab, setGerenciaTab] = useState<"ACTIVOS" | "CERRADOS">("ACTIVOS");
+  const [adminSection, setAdminSection] = useState<"usuarios" | "equipos">("usuarios");
+  const [showEquiposView, setShowEquiposView] = useState(false);
   const [activeTab, setActiveTab] = useState<MobileTab>("chat");
   const [chatMode, setChatMode] = useState<ChatMode>("reporte");
 
@@ -885,9 +895,11 @@ export default function HomePage() {
 
   const isClosedWell = activePozo?.estado === "CERRADO";
   const isGerencia = auth?.usuario.rol === "GERENCIA";
+  const isAdmin = auth?.usuario.rol === "ADMIN";
   const isHse = auth?.usuario.rol === "HSE";
+  const isMantenimiento = auth?.usuario.rol === "MANTENIMIENTO";
   const isSupervisor = auth?.usuario.rol === "SUPERVISOR";
-  const isReadOnlyWell = Boolean(activePozo?.solo_lectura || isGerencia);
+  const isReadOnlyWell = Boolean(activePozo?.solo_lectura || isGerencia || isAdmin);
   const activeChatMode: ChatMode = isReadOnlyWell ? "consulta" : chatMode;
 
   const visibleMessages: ChatMessage[] = (() => {
@@ -909,6 +921,7 @@ export default function HomePage() {
     if (!auth) return;
     setWellDropdownOpen(false);
     setMobileMenuOpen(false);
+    setShowEquiposView(false);
     setSelectedPozoId(pozo.id);
     setPendingPhotoUrl(null);
     setDraftEvent(null);
@@ -975,6 +988,8 @@ export default function HomePage() {
       setAuth(stored);
       setSelectedPozoId(defaultWell?.id ?? null);
       setGerenciaView(data.usuario.rol === "GERENCIA" ? "panel" : "detalle");
+      setAdminSection("usuarios");
+      setShowEquiposView(false);
       setChatMode(defaultWell?.solo_lectura ? "consulta" : "reporte");
       setActiveTab("chat");
       setDraftEvent(null);
@@ -992,7 +1007,16 @@ export default function HomePage() {
       );
       setStatusBanner(null);
 
-      if (defaultWell) {
+      // Si venía de escanear un QR (/equipo/[token]) sin sesión, redirigir de vuelta de forma segura
+      const pendingRedirect = window.sessionStorage.getItem(POST_LOGIN_REDIRECT_KEY);
+      if (pendingRedirect && /^\/equipo\/[A-Za-z0-9_-]{4,64}$/.test(pendingRedirect)) {
+        window.sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
+        router.push(pendingRedirect);
+        return;
+      }
+      window.sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
+
+      if (defaultWell && data.usuario.rol !== "ADMIN") {
         await fetchDashboard(data.token, defaultWell.id);
       }
       if (data.usuario.rol === "GERENCIA") {
@@ -1012,6 +1036,8 @@ export default function HomePage() {
     setDashboard(null);
     setAdminOverview(null);
     setSelectedPozoId(null);
+    setShowEquiposView(false);
+    setAdminSection("usuarios");
     setMensajesReportar({});
     setMensajesRelevo({});
     setDraftEvent(null);
@@ -1922,7 +1948,7 @@ export default function HomePage() {
   const showIotPanel = isSupervisor && !isReadOnlyWell;
   const showHseAuditPanel = isHse && !isReadOnlyWell;
   const hasRightPanel = showIotPanel || showHseAuditPanel;
-  const inDetailView = !isGerencia || gerenciaView === "detalle";
+  const inDetailView = !isAdmin && !showEquiposView && (!isGerencia || gerenciaView === "detalle");
 
   const adminPozosFiltered = (adminOverview?.pozos ?? []).filter((p) =>
     gerenciaTab === "ACTIVOS" ? p.estado === "ACTIVO" : p.estado === "CERRADO"
@@ -1953,8 +1979,9 @@ export default function HomePage() {
                 />
               </div>
 
-              {/* Selector Mis Pozos */}
-              <div className="relative min-w-0 flex-1 md:flex-initial">
+              {/* Selector Mis Pozos (oculto para rol ADMIN que no edita ni opera pozos) */}
+              {!isAdmin ? (
+                <div className="relative min-w-0 flex-1 md:flex-initial">
                 <button
                   type="button"
                   onClick={() => {
@@ -2052,6 +2079,12 @@ export default function HomePage() {
                   </div>
                 )}
               </div>
+              ) : (
+                <div className="inline-flex items-center gap-2 rounded-xl border border-[#A3F700]/35 bg-[#A3F700]/10 px-3 py-2 text-sm font-extrabold text-[#A3F700]">
+                  <Shield className="h-4 w-4 shrink-0" />
+                  <span>Panel Administrador</span>
+                </div>
+              )}
             </div>
 
             {/* Derecha Móvil: Menú compacto (⋮) */}
@@ -2094,10 +2127,52 @@ export default function HomePage() {
                         Mi Perfil
                       </button>
 
+                      {isAdmin && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAdminSection("usuarios");
+                              setMobileMenuOpen(false);
+                            }}
+                            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
+                          >
+                            <Shield className="h-5 w-5 text-[#A3F700]" />
+                            Usuarios
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAdminSection("equipos");
+                              setMobileMenuOpen(false);
+                            }}
+                            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
+                          >
+                            <QrCode className="h-5 w-5 text-[#A3F700]" />
+                            Equipos y QR
+                          </button>
+                        </>
+                      )}
+
+                      {!isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowEquiposView((v) => !v);
+                            setMobileMenuOpen(false);
+                          }}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
+                        >
+                          <QrCode className="h-5 w-5 text-[#A3F700]" />
+                          {showEquiposView ? "Volver al Pozo" : "Equipos y QR"}
+                        </button>
+                      )}
+
                       {isGerencia && (
                         <button
                           type="button"
                           onClick={() => {
+                            setShowEquiposView(false);
                             setGerenciaView((v) => (v === "panel" ? "detalle" : "panel"));
                             setMobileMenuOpen(false);
                           }}
@@ -2108,7 +2183,7 @@ export default function HomePage() {
                         </button>
                       )}
 
-                      {activePozo && (
+                      {!isAdmin && activePozo && (
                         <button
                           type="button"
                           onClick={() => void handleDownloadPdf()}
@@ -2146,13 +2221,45 @@ export default function HomePage() {
 
             {/* Derecha Desktop: Acciones limpias */}
             <div className="hidden items-center gap-2.5 md:flex">
+              {isAdmin && (
+                <div className="inline-flex rounded-xl border border-[#232834] bg-[#13161D] p-1">
+                  <button
+                    type="button"
+                    onClick={() => setAdminSection("usuarios")}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-bold transition ${
+                      adminSection === "usuarios"
+                        ? "bg-[#A3F700] text-[#0B0D11]"
+                        : "text-[#9CA3AF] hover:text-[#F5F3EA]"
+                    }`}
+                  >
+                    <Shield className="h-4 w-4" />
+                    Usuarios
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAdminSection("equipos")}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-bold transition ${
+                      adminSection === "equipos"
+                        ? "bg-[#A3F700] text-[#0B0D11]"
+                        : "text-[#9CA3AF] hover:text-[#F5F3EA]"
+                    }`}
+                  >
+                    <QrCode className="h-4 w-4" />
+                    Equipos y QR
+                  </button>
+                </div>
+              )}
+
               {isGerencia && (
                 <div className="inline-flex rounded-xl border border-[#232834] bg-[#13161D] p-1">
                   <button
                     type="button"
-                    onClick={() => setGerenciaView("panel")}
+                    onClick={() => {
+                      setShowEquiposView(false);
+                      setGerenciaView("panel");
+                    }}
                     className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-bold transition ${
-                      gerenciaView === "panel"
+                      !showEquiposView && gerenciaView === "panel"
                         ? "bg-[#A3F700] text-[#0B0D11]"
                         : "text-[#9CA3AF] hover:text-[#F5F3EA]"
                     }`}
@@ -2162,9 +2269,12 @@ export default function HomePage() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setGerenciaView("detalle")}
+                    onClick={() => {
+                      setShowEquiposView(false);
+                      setGerenciaView("detalle");
+                    }}
                     className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-bold transition ${
-                      gerenciaView === "detalle"
+                      !showEquiposView && gerenciaView === "detalle"
                         ? "bg-[#A3F700] text-[#0B0D11]"
                         : "text-[#9CA3AF] hover:text-[#F5F3EA]"
                     }`}
@@ -2173,6 +2283,21 @@ export default function HomePage() {
                     Ver Pozo
                   </button>
                 </div>
+              )}
+
+              {!isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setShowEquiposView((v) => !v)}
+                  className={`inline-flex h-11 items-center gap-1.5 rounded-xl border px-3.5 text-sm font-bold transition ${
+                    showEquiposView
+                      ? "border-[#A3F700]/60 bg-[#A3F700] text-[#0B0D11]"
+                      : "border-[#232834] bg-[#13161D] text-[#F5F3EA] hover:border-[#323949]"
+                  }`}
+                >
+                  <QrCode className={`h-4 w-4 ${showEquiposView ? "text-[#0B0D11]" : "text-[#A3F700]"}`} />
+                  Equipos y QR
+                </button>
               )}
 
               <button
@@ -2185,7 +2310,7 @@ export default function HomePage() {
                 {busyAction === "seed" ? "Reiniciando..." : "Reiniciar Demo"}
               </button>
 
-              {activePozo && (
+              {!isAdmin && activePozo && (
                 <button
                   type="button"
                   onClick={() => void handleDownloadPdf()}
@@ -2378,8 +2503,40 @@ export default function HomePage() {
         </div>
       )}
 
-      {/* ==================== PANEL GERENCIAL (GERENCIA) ==================== */}
-      {isGerencia && gerenciaView === "panel" ? (
+      {/* ==================== PANEL ADMIN (USUARIOS / EQUIPOS SIN EDICIÓN DE POZOS) ==================== */}
+      {isAdmin ? (
+        <main className="mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 flex-col overflow-hidden">
+          {adminSection === "usuarios" ? (
+            <AdminUsersPanel
+              apiUrl={API_URL}
+              authToken={auth.token}
+              currentUserId={auth.usuario.id}
+              onStatusMessage={(msg) => setStatusBanner(msg)}
+            />
+          ) : (
+            <EquiposSection
+              apiUrl={API_URL}
+              authToken={auth.token}
+              userRole={auth.usuario.rol}
+              pozos={auth.pozosDisponibles}
+              defaultPozoId={activePozo?.id ?? null}
+              onStatusMessage={(msg) => setStatusBanner(msg)}
+            />
+          )}
+        </main>
+      ) : showEquiposView ? (
+        /* ==================== MÓDULO EQUIPOS Y QR (SUPERVISOR / MANTENIMIENTO / HSE / GERENCIA) ==================== */
+        <main className="mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 flex-col overflow-hidden">
+          <EquiposSection
+            apiUrl={API_URL}
+            authToken={auth.token}
+            userRole={auth.usuario.rol}
+            pozos={auth.pozosDisponibles}
+            defaultPozoId={activePozo?.id ?? null}
+            onStatusMessage={(msg) => setStatusBanner(msg)}
+          />
+        </main>
+      ) : isGerencia && gerenciaView === "panel" ? (
         <main className="mx-auto w-full max-w-[1440px] flex-1 overflow-y-auto p-4 pb-8 md:p-6">
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -3364,7 +3521,7 @@ export default function HomePage() {
       {/* ==================== NAVEGACIÓN INFERIOR MÓVIL (14px LEGIBLE) ==================== */}
       {inDetailView && (
         <nav className="sticky bottom-0 z-30 shrink-0 border-t border-[#232834] bg-[#0B0D11] pb-[env(safe-area-inset-bottom)] lg:hidden">
-          <div className={`grid ${hasRightPanel ? "grid-cols-4" : "grid-cols-3"}`}>
+          <div className="grid grid-cols-4">
             <button
               type="button"
               onClick={() => setActiveTab("chat")}
@@ -3404,7 +3561,7 @@ export default function HomePage() {
               <span>Bitácora</span>
             </button>
 
-            {showIotPanel && (
+            {showIotPanel ? (
               <button
                 type="button"
                 onClick={() => setActiveTab("iot")}
@@ -3417,9 +3574,7 @@ export default function HomePage() {
                 <Cpu className="h-5 w-5" />
                 <span>IoT</span>
               </button>
-            )}
-
-            {showHseAuditPanel && (
+            ) : showHseAuditPanel ? (
               <button
                 type="button"
                 onClick={() => setActiveTab("hse")}
@@ -3431,6 +3586,17 @@ export default function HomePage() {
               >
                 <ShieldCheck className="h-5 w-5" />
                 <span>LOTO</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowEquiposView(true)}
+                className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
+                  isMantenimiento ? "text-[#A3F700]" : "text-[#9CA3AF] hover:text-[#A3F700]"
+                }`}
+              >
+                <Wrench className="h-5 w-5" />
+                <span>Equipos</span>
               </button>
             )}
           </div>

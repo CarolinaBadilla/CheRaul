@@ -5,8 +5,9 @@ import logging
 import os
 import re
 import unicodedata
+import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 from xml.sax.saxutils import escape as xml_escape
@@ -37,7 +38,7 @@ from app.ai_service import (
 )
 from app.config import settings
 from app.database import AsyncSessionLocal, get_db, init_db
-from app.models import Alerta, AsignacionPozo, Evento, Pozo, SOP, Turno, Usuario
+from app.models import Alerta, AsignacionPozo, Equipo, Evento, Pozo, SOP, Turno, Usuario
 from app.security import (
     UPLOAD_DIR,
     api_rate_limiter,
@@ -51,6 +52,7 @@ from app.security import (
     log_security_event,
     login_rate_limiter,
     needs_pin_rehash,
+    require_admin,
     require_gerencia,
     sanitize_pii,
     validate_and_save_image,
@@ -76,7 +78,13 @@ DEFAULT_USER_DNIS = {
     "LEG-108": "36222333",
     "LEG-312": "34333444",
     "LEG-901": "28999000",
+    "ADM-001": "30111999",
+    "MNT-205": "33444555",
 }
+EQUIPO_CATEGORIES = ("Izaje", "Bombeo", "Generación", "Valvulería", "Instrumentación")
+EQUIPO_STATES = ("OPERATIVO", "EN_MANTENIMIENTO", "BLOQUEADO_LOTO")
+EQUIPO_WRITE_ROLES = {"MANTENIMIENTO", "SUPERVISOR", "ADMIN"}
+ADMIN_CREATABLE_ROLES = ("SUPERVISOR", "HSE", "MANTENIMIENTO", "GERENCIA")
 
 
 def _utcnow() -> datetime:
@@ -134,7 +142,8 @@ _CLOSURE_THEME_GROUPS: dict[str, tuple[str, ...]] = {
 }
 
 _EQUIPMENT_UNIT_RE = re.compile(
-    r"\b(grua|bomba|linea|valvula|camion|tolva|set|mezclador|blender)\s*(?:n[°o]?|nro|#)?\s*(\d+)\b"
+    r"\b(grua|bomba|linea|valvula|camion|tolva|set|mezclador|blender)"
+    r"(?:\s+[a-z]{2,15}){0,2}\s*(?:n[°o]?|nro|#)?\s*(\d+)\b"
 )
 
 _CLOSURE_STOPWORDS = {
@@ -262,10 +271,12 @@ async def _ensure_default_seed() -> None:
             await _seed_demo_data(db)
             return
 
-        # Backfill de DNI y migración automática de PINs legacy en texto plano a bcrypt
+        # Backfill de DNI, migración automática de PINs legacy a bcrypt y semillas ADMIN/MANTENIMIENTO/Equipos
         users_res = await db.execute(select(Usuario))
+        existing_users = list(users_res.scalars().all())
+        users_by_legajo = {u.legajo.upper(): u for u in existing_users}
         updated = False
-        for usr in users_res.scalars().all():
+        for usr in existing_users:
             if not usr.dni and usr.legajo in DEFAULT_USER_DNIS:
                 usr.dni = DEFAULT_USER_DNIS[usr.legajo]
                 updated = True
@@ -273,6 +284,77 @@ async def _ensure_default_seed() -> None:
                 usr.pin_hash = hash_pin(usr.pin_hash, usr.legajo)
                 updated = True
                 log_security_event("legacy_plaintext_pin_migrated", level="info", legajo=usr.legajo)
+
+        if "ADM-001" not in users_by_legajo:
+            db.add(
+                Usuario(
+                    legajo="ADM-001",
+                    dni="30111999",
+                    nombre="Carlos Aguirre",
+                    cargo="Administrador de Sistema",
+                    rol="ADMIN",
+                    pin_hash=hash_pin("0000", "ADM-001"),
+                    activo=True,
+                )
+            )
+            updated = True
+
+        pozo_aguada_res = await db.execute(
+            select(Pozo).where(Pozo.codigo == "PAD-AGUADA-PICHANA-04")
+        )
+        pozo_aguada = pozo_aguada_res.scalar_one_or_none()
+
+        if "MNT-205" not in users_by_legajo:
+            u_diego = Usuario(
+                legajo="MNT-205",
+                dni="33444555",
+                nombre="Diego Morales",
+                cargo="Técnico de Mantenimiento",
+                rol="MANTENIMIENTO",
+                pin_hash=hash_pin("4444", "MNT-205"),
+                activo=True,
+            )
+            db.add(u_diego)
+            await db.flush()
+            if pozo_aguada:
+                db.add(AsignacionPozo(usuario_id=u_diego.id, pozo_id=pozo_aguada.id, activa=True))
+            updated = True
+
+        eq_count = (await db.execute(select(func.count(Equipo.id)))).scalar_one()
+        if eq_count == 0 and pozo_aguada:
+            today = _utcnow().astimezone(ART_TZ).date()
+            db.add_all(
+                [
+                    Equipo(
+                        qr_token=uuid.uuid4().hex,
+                        codigo_interno="EQ-GRU-002",
+                        nombre="Grúa Auxiliar 2",
+                        categoria="Izaje",
+                        marca_modelo="Grove RT765E-2",
+                        numero_serie="GRV-2023-8841",
+                        fecha_compra=date(2023, 6, 15),
+                        proximo_mantenimiento=today + timedelta(days=5),
+                        estado="OPERATIVO",
+                        pozo_id=pozo_aguada.id,
+                        notas_tecnicas="Inspección de cable de acero y celda de carga verificada.",
+                    ),
+                    Equipo(
+                        qr_token=uuid.uuid4().hex,
+                        codigo_interno="EQ-BOM-004",
+                        nombre="Bomba de Fractura 4",
+                        categoria="Bombeo",
+                        marca_modelo="SPM QWS 2500",
+                        numero_serie="SPM-2024-4092",
+                        fecha_compra=date(2024, 3, 10),
+                        proximo_mantenimiento=today + timedelta(days=25),
+                        estado="OPERATIVO",
+                        pozo_id=pozo_aguada.id,
+                        notas_tecnicas="Empaquetaduras y válvulas fluid-end renovadas en etapa 15.",
+                    ),
+                ]
+            )
+            updated = True
+
         if updated:
             await db.commit()
 
@@ -307,7 +389,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Demo-Pin", "X-User-Legajo", "X-User-Pin"],
 )
 
@@ -422,6 +504,48 @@ class UpdatePozoRequest(BaseModel):
     integrantes_ids: list[int] | None = None
 
 
+class AdminCreateUserRequest(BaseModel):
+    nombre: str = Field(..., min_length=2, max_length=120)
+    dni: str = Field(..., min_length=6, max_length=24)
+    legajo: str = Field(..., min_length=2, max_length=32)
+    cargo: str = Field(..., min_length=2, max_length=120)
+    rol: Literal["SUPERVISOR", "HSE", "MANTENIMIENTO", "GERENCIA"]
+    pin: str = Field(..., min_length=4, max_length=8)
+
+
+class AdminUpdateUserRequest(BaseModel):
+    nombre: str | None = Field(default=None, min_length=2, max_length=120)
+    cargo: str | None = Field(default=None, min_length=2, max_length=120)
+    rol: Literal["SUPERVISOR", "HSE", "MANTENIMIENTO", "GERENCIA", "ADMIN"] | None = None
+    activo: bool | None = None
+    pin_nuevo: str | None = Field(default=None, min_length=4, max_length=8)
+
+
+class CreateEquipoRequest(BaseModel):
+    codigo_interno: str = Field(..., min_length=2, max_length=64)
+    nombre: str = Field(..., min_length=2, max_length=160)
+    categoria: Literal["Izaje", "Bombeo", "Generación", "Valvulería", "Instrumentación"]
+    marca_modelo: str | None = Field(default=None, max_length=160)
+    numero_serie: str | None = Field(default=None, max_length=120)
+    fecha_compra: date | None = None
+    proximo_mantenimiento: date | None = None
+    estado: Literal["OPERATIVO", "EN_MANTENIMIENTO", "BLOQUEADO_LOTO"] = "OPERATIVO"
+    pozo_id: int | None = None
+    notas_tecnicas: str | None = Field(default=None, max_length=2000)
+
+
+class UpdateEquipoRequest(BaseModel):
+    nombre: str | None = Field(default=None, min_length=2, max_length=160)
+    categoria: Literal["Izaje", "Bombeo", "Generación", "Valvulería", "Instrumentación"] | None = None
+    marca_modelo: str | None = Field(default=None, max_length=160)
+    numero_serie: str | None = Field(default=None, max_length=120)
+    fecha_compra: date | None = None
+    proximo_mantenimiento: date | None = None
+    estado: Literal["OPERATIVO", "EN_MANTENIMIENTO", "BLOQUEADO_LOTO"] | None = None
+    pozo_id: int | None = None
+    notas_tecnicas: str | None = Field(default=None, max_length=2000)
+
+
 class TTSRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=2000)
 
@@ -476,6 +600,46 @@ def _serialize_usuario(usuario: Usuario) -> dict:
         "nombre": usuario.nombre,
         "cargo": usuario.cargo,
         "rol": usuario.rol,
+        "activo": bool(getattr(usuario, "activo", True)),
+        "created_at": usuario.created_at.isoformat() if usuario.created_at else None,
+    }
+
+
+def _compute_maintenance_status(prox: date | None) -> tuple[str, int | None]:
+    if not prox:
+        return "SIN_FECHA", None
+    today = _utcnow().astimezone(ART_TZ).date()
+    days_left = (prox - today).days
+    if days_left < 0:
+        return "VENCIDO", days_left
+    if days_left <= 7:
+        return "PROXIMO", days_left
+    return "OK", days_left
+
+
+def _serialize_equipo(equipo: Equipo, pozo: Pozo | None = None) -> dict:
+    mant_estado, dias_restantes = _compute_maintenance_status(equipo.proximo_mantenimiento)
+    target_pozo = pozo if pozo is not None else getattr(equipo, "pozo", None)
+    return {
+        "id": equipo.id,
+        "qr_token": equipo.qr_token,
+        "codigo_interno": equipo.codigo_interno,
+        "nombre": equipo.nombre,
+        "categoria": equipo.categoria,
+        "marca_modelo": equipo.marca_modelo,
+        "numero_serie": equipo.numero_serie,
+        "fecha_compra": equipo.fecha_compra.isoformat() if equipo.fecha_compra else None,
+        "proximo_mantenimiento": (
+            equipo.proximo_mantenimiento.isoformat() if equipo.proximo_mantenimiento else None
+        ),
+        "mantenimiento_alerta": mant_estado,
+        "dias_para_mantenimiento": dias_restantes,
+        "estado": equipo.estado,
+        "pozo_id": equipo.pozo_id,
+        "pozo_codigo": target_pozo.codigo if target_pozo else None,
+        "pozo_nombre": target_pozo.nombre if target_pozo else None,
+        "notas_tecnicas": clean_plain_text(equipo.notas_tecnicas or ""),
+        "created_at": equipo.created_at.isoformat() if equipo.created_at else None,
     }
 
 
@@ -530,8 +694,8 @@ def _serialize_pozo_access(
 ) -> dict:
     solo_lectura = (
         pozo.estado == "CERRADO"
-        or user.rol == "GERENCIA"
-        or (user.rol in {"SUPERVISOR", "HSE"} and not asignacion_activa)
+        or user.rol in {"GERENCIA", "ADMIN"}
+        or (user.rol in {"SUPERVISOR", "HSE", "MANTENIMIENTO"} and not asignacion_activa)
     )
     return {
         "id": pozo.id,
@@ -556,7 +720,7 @@ async def _get_pozos_for_user(db: AsyncSession, user: Usuario) -> tuple[dict | N
 
     pozos_list: list[dict] = []
 
-    if user.rol == "GERENCIA":
+    if user.rol in {"GERENCIA", "ADMIN"}:
         pozos_res = await db.execute(select(Pozo).order_by(Pozo.id.asc()))
         all_pozos = list(pozos_res.scalars().all())
         all_pozos.sort(key=lambda p: (0 if p.estado == "ACTIVO" else 1, p.id))
@@ -652,16 +816,17 @@ async def _check_well_access(
             detail="Pozo cerrado: solo se permiten consultas históricas y exportación de PDF.",
         )
 
-    if user.rol == "GERENCIA":
+    if user.rol in {"GERENCIA", "ADMIN"}:
         if require_write:
             log_security_event(
-                "well_write_blocked_gerencia",
+                "well_write_blocked_admin_or_gerencia",
                 legajo=user.legajo,
+                rol=user.rol,
                 pozo=pozo.codigo,
             )
             raise HTTPException(
                 status_code=403,
-                detail="El rol GERENCIA opera en modo consulta y administración sobre el pozo.",
+                detail=f"El rol {user.rol} no puede cargar novedades operativas de campo sobre el pozo.",
             )
         return pozo.estado == "ACTIVO"
 
@@ -803,7 +968,7 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
 
     await db.execute(
         text(
-            "TRUNCATE TABLE asignaciones_pozo, alertas, eventos, turnos, pozos, usuarios, sops "
+            "TRUNCATE TABLE equipos, asignaciones_pozo, alertas, eventos, turnos, pozos, usuarios, sops "
             "RESTART IDENTITY CASCADE;"
         )
     )
@@ -863,7 +1028,7 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
     db.add_all([turno_aguada, turno_loma, turno_bajada])
     await db.flush()
 
-    # 2. Usuarios (4) con DNI y Legajo
+    # 2. Usuarios (6) con DNI y Legajo (todos hasheados con bcrypt)
     u_martin = Usuario(
         legajo="LEG-104",
         dni="35111222",
@@ -871,6 +1036,7 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
         cargo="Supervisor Campo (Turno Saliente)",
         rol="SUPERVISOR",
         pin_hash=hash_pin("1111", "LEG-104"),
+        activo=True,
     )
     u_facundo = Usuario(
         legajo="LEG-108",
@@ -879,6 +1045,7 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
         cargo="Supervisor Campo (Turno Relevo)",
         rol="SUPERVISOR",
         pin_hash=hash_pin("2222", "LEG-108"),
+        activo=True,
     )
     u_luciana = Usuario(
         legajo="LEG-312",
@@ -887,6 +1054,16 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
         cargo="Especialista HSE",
         rol="HSE",
         pin_hash=hash_pin("3333", "LEG-312"),
+        activo=True,
+    )
+    u_diego = Usuario(
+        legajo="MNT-205",
+        dni="33444555",
+        nombre="Diego Morales",
+        cargo="Técnico de Mantenimiento",
+        rol="MANTENIMIENTO",
+        pin_hash=hash_pin("4444", "MNT-205"),
+        activo=True,
     )
     u_laura = Usuario(
         legajo="LEG-901",
@@ -895,8 +1072,18 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
         cargo="Gerencia / Company Man",
         rol="GERENCIA",
         pin_hash=hash_pin("9999", "LEG-901"),
+        activo=True,
     )
-    db.add_all([u_martin, u_facundo, u_luciana, u_laura])
+    u_carlos = Usuario(
+        legajo="ADM-001",
+        dni="30111999",
+        nombre="Carlos Aguirre",
+        cargo="Administrador de Sistema",
+        rol="ADMIN",
+        pin_hash=hash_pin("0000", "ADM-001"),
+        activo=True,
+    )
+    db.add_all([u_martin, u_facundo, u_luciana, u_diego, u_laura, u_carlos])
     await db.flush()
 
     # 3. Asignaciones según reglas de negocio
@@ -911,6 +1098,41 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
             # Luciana (HSE): asignada simultáneamente a ambos pozos activos
             AsignacionPozo(usuario_id=u_luciana.id, pozo_id=pozo_aguada.id, activa=True),
             AsignacionPozo(usuario_id=u_luciana.id, pozo_id=pozo_bajada.id, activa=True),
+            # Diego (MANTENIMIENTO): asignado a Aguada Pichana 04 activo
+            AsignacionPozo(usuario_id=u_diego.id, pozo_id=pozo_aguada.id, activa=True),
+        ]
+    )
+
+    # Inventario base de equipos (en estado OPERATIVO, sin alertas ni eventos precargados)
+    today = now.astimezone(ART_TZ).date()
+    db.add_all(
+        [
+            Equipo(
+                qr_token=uuid.uuid4().hex,
+                codigo_interno="EQ-GRU-002",
+                nombre="Grúa Auxiliar 2",
+                categoria="Izaje",
+                marca_modelo="Grove RT765E-2",
+                numero_serie="GRV-2023-8841",
+                fecha_compra=date(2023, 6, 15),
+                proximo_mantenimiento=today + timedelta(days=5),
+                estado="OPERATIVO",
+                pozo_id=pozo_aguada.id,
+                notas_tecnicas="Inspección de cable de acero y celda de carga verificada.",
+            ),
+            Equipo(
+                qr_token=uuid.uuid4().hex,
+                codigo_interno="EQ-BOM-004",
+                nombre="Bomba de Fractura 4",
+                categoria="Bombeo",
+                marca_modelo="SPM QWS 2500",
+                numero_serie="SPM-2024-4092",
+                fecha_compra=date(2024, 3, 10),
+                proximo_mantenimiento=today + timedelta(days=25),
+                estado="OPERATIVO",
+                pozo_id=pozo_aguada.id,
+                notas_tecnicas="Empaquetaduras y válvulas fluid-end renovadas en etapa 15.",
+            ),
         ]
     )
 
@@ -936,7 +1158,7 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
         "turno_id": turno_aguada.id,
         "pozo_id": pozo_aguada.id,
         "pozos_cargados": 3,
-        "usuarios_cargados": 4,
+        "usuarios_cargados": 6,
         "sops_cargados": len(sops_data),
         "eventos_cargados": 0,
         "alertas_cargadas": 0,
@@ -996,6 +1218,13 @@ async def auth_login(
         log_security_event("login_failed", ip=client_ip, identifier=q_fold[:40])
         raise HTTPException(status_code=401, detail="DNI, Legajo o PIN incorrecto.")
 
+    if not getattr(matched_user, "activo", True):
+        log_security_event("login_inactive_user", ip=client_ip, legajo=matched_user.legajo)
+        raise HTTPException(
+            status_code=403,
+            detail="Tu cuenta se encuentra desactivada. Contactá al Administrador.",
+        )
+
     login_rate_limiter.reset(client_ip, q_fold)
     # Migración transparente a bcrypt para hashes PBKDF2 o legacy existentes
     if needs_pin_rehash(matched_user.pin_hash):
@@ -1044,11 +1273,11 @@ async def upload_photo(
     if pozo_id is not None:
         pozo, _turno = await _resolve_pozo_and_turno(db, pozo_id=pozo_id)
         await _check_well_access(db, user, pozo, require_write=True)
-    elif user.rol == "GERENCIA":
-        log_security_event("upload_blocked_gerencia", legajo=user.legajo)
+    elif user.rol in {"GERENCIA", "ADMIN"}:
+        log_security_event("upload_blocked_role", legajo=user.legajo, rol=user.rol)
         raise HTTPException(
             status_code=403,
-            detail="El rol GERENCIA no puede adjuntar evidencia operativa de campo.",
+            detail=f"El rol {user.rol} no puede adjuntar evidencia operativa de campo.",
         )
 
     foto_url = await validate_and_save_image(file)
@@ -2062,7 +2291,7 @@ async def admin_overview(
 
     users_res = await db.execute(
         select(Usuario)
-        .where(Usuario.rol.in_(["SUPERVISOR", "HSE"]))
+        .where(Usuario.rol.in_(["SUPERVISOR", "HSE", "MANTENIMIENTO"]), Usuario.activo.is_(True))
         .order_by(Usuario.rol.desc(), Usuario.nombre.asc())
     )
     usuarios_asignables = [
@@ -2201,7 +2430,7 @@ async def admin_assign_users(
         usuario = await db.get(Usuario, uid)
         if not usuario:
             raise HTTPException(status_code=404, detail=f"Usuario {uid} no encontrado.")
-        if usuario.rol == "GERENCIA":
+        if usuario.rol in {"GERENCIA", "ADMIN"}:
             continue
 
         # Regla clave para SUPERVISOR: máximo 1 pozo activo simultáneo
@@ -2243,6 +2472,7 @@ async def admin_assign_users(
         "cuadrilla_activa": crew,
         "reasignaciones": reassigned_notes,
     }
+
 
 
 @app.patch("/api/admin/pozos/{pozo_id}")
@@ -2310,7 +2540,7 @@ async def admin_update_pozo(
         # Activar/reasignar integrantes seleccionados respetando reglas por rol
         for uid in desired_set:
             usuario = await db.get(Usuario, uid)
-            if not usuario or usuario.rol == "GERENCIA":
+            if not usuario or usuario.rol in {"GERENCIA", "ADMIN"}:
                 continue
 
             if usuario.rol == "SUPERVISOR":
@@ -2357,6 +2587,463 @@ async def admin_update_pozo(
         },
         "cuadrilla_activa": crew,
         "reasignaciones": reassigned_notes,
+    }
+
+
+# ==================== ENDPOINTS EXCLUSIVOS ADMIN (GESTIÓN DE USUARIOS) ====================
+
+
+@app.get("/api/admin/usuarios")
+async def admin_list_usuarios(
+    _admin: Usuario = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    res = await db.execute(select(Usuario).order_by(Usuario.id.asc()))
+    usuarios = [_serialize_usuario(u) for u in res.scalars().all()]
+    return {"usuarios": usuarios}
+
+
+@app.post("/api/admin/usuarios")
+async def admin_create_usuario(
+    payload: AdminCreateUserRequest,
+    request: Request,
+    admin: Usuario = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    nombre_clean = limpiarTextoPlano(payload.nombre)
+    cargo_clean = limpiarTextoPlano(payload.cargo)
+    legajo_norm = payload.legajo.strip().upper()
+    dni_digits = _digits_only(payload.dni)
+    pin_clean = payload.pin.strip()
+
+    if len(nombre_clean) < 2 or len(cargo_clean) < 2:
+        raise HTTPException(status_code=400, detail="Nombre y cargo deben tener al menos 2 caracteres.")
+    if len(dni_digits) < 6 or len(dni_digits) > 12:
+        raise HTTPException(status_code=400, detail="Ingresá un DNI válido (solo dígitos).")
+    if not pin_clean.isdigit() or not (4 <= len(pin_clean) <= 8):
+        raise HTTPException(status_code=400, detail="El PIN inicial debe tener entre 4 y 8 dígitos.")
+
+    dup_leg = await db.execute(select(Usuario).where(func.upper(Usuario.legajo) == legajo_norm))
+    if dup_leg.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail=f"Ya existe un usuario con legajo {legajo_norm}.")
+
+    dup_dni = await db.execute(select(Usuario).where(Usuario.dni == dni_digits))
+    if dup_dni.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail=f"Ya existe un usuario con DNI {dni_digits}.")
+
+    nuevo = Usuario(
+        legajo=legajo_norm,
+        dni=dni_digits,
+        nombre=nombre_clean,
+        cargo=cargo_clean,
+        rol=payload.rol,
+        pin_hash=hash_pin(pin_clean, legajo_norm),
+        activo=True,
+    )
+    db.add(nuevo)
+    await db.commit()
+    await db.refresh(nuevo)
+
+    log_security_event(
+        "admin_user_created",
+        level="info",
+        ip=get_client_ip(request),
+        actor=admin.legajo,
+        target=nuevo.legajo,
+        rol=nuevo.rol,
+    )
+    return {"status": "ok", "usuario": _serialize_usuario(nuevo)}
+
+
+@app.patch("/api/admin/usuarios/{user_id}")
+async def admin_update_usuario(
+    user_id: int,
+    payload: AdminUpdateUserRequest,
+    request: Request,
+    admin: Usuario = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    target = await db.get(Usuario, user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+    if target.id == admin.id:
+        if payload.activo is False:
+            raise HTTPException(status_code=400, detail="No podés desactivar tu propia cuenta ADMIN.")
+        if payload.rol is not None and payload.rol != "ADMIN":
+            raise HTTPException(status_code=400, detail="No podés cambiar tu propio rol ADMIN.")
+
+    if payload.nombre is not None:
+        clean_nombre = limpiarTextoPlano(payload.nombre)
+        if len(clean_nombre) < 2:
+            raise HTTPException(status_code=400, detail="El nombre debe tener al menos 2 caracteres.")
+        target.nombre = clean_nombre
+
+    if payload.cargo is not None:
+        clean_cargo = limpiarTextoPlano(payload.cargo)
+        if len(clean_cargo) < 2:
+            raise HTTPException(status_code=400, detail="El cargo debe tener al menos 2 caracteres.")
+        target.cargo = clean_cargo
+
+    if payload.rol is not None:
+        target.rol = payload.rol
+
+    if payload.activo is not None:
+        target.activo = bool(payload.activo)
+        if not target.activo:
+            asig_res = await db.execute(
+                select(AsignacionPozo).where(
+                    AsignacionPozo.usuario_id == target.id,
+                    AsignacionPozo.activa.is_(True),
+                )
+            )
+            for asig in asig_res.scalars().all():
+                asig.activa = False
+
+    pin_reset = False
+    if payload.pin_nuevo is not None:
+        pin_nuevo = payload.pin_nuevo.strip()
+        if not pin_nuevo.isdigit() or not (4 <= len(pin_nuevo) <= 8):
+            raise HTTPException(status_code=400, detail="El nuevo PIN debe tener entre 4 y 8 dígitos.")
+        target.pin_hash = hash_pin(pin_nuevo, target.legajo)
+        pin_reset = True
+
+    await db.commit()
+    await db.refresh(target)
+
+    log_security_event(
+        "admin_user_updated",
+        level="info",
+        ip=get_client_ip(request),
+        actor=admin.legajo,
+        target=target.legajo,
+        rol=target.rol,
+        activo=target.activo,
+        pin_reset=pin_reset,
+    )
+    return {"status": "ok", "usuario": _serialize_usuario(target)}
+
+
+@app.delete("/api/admin/usuarios/{user_id}")
+async def admin_deactivate_usuario(
+    user_id: int,
+    request: Request,
+    admin: Usuario = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    target = await db.get(Usuario, user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+    if target.id == admin.id:
+        raise HTTPException(status_code=400, detail="No podés desactivar tu propia cuenta ADMIN.")
+
+    target.activo = False
+    asig_res = await db.execute(
+        select(AsignacionPozo).where(
+            AsignacionPozo.usuario_id == target.id,
+            AsignacionPozo.activa.is_(True),
+        )
+    )
+    for asig in asig_res.scalars().all():
+        asig.activa = False
+
+    await db.commit()
+    await db.refresh(target)
+
+    log_security_event(
+        "admin_user_deactivated",
+        level="info",
+        ip=get_client_ip(request),
+        actor=admin.legajo,
+        target=target.legajo,
+    )
+    return {"status": "ok", "desactivado": True, "usuario": _serialize_usuario(target)}
+
+
+# ==================== MÓDULO DE EQUIPOS, QR Y FICHA DE CAMPO ====================
+
+
+def _event_matches_equipo(evento: Evento, equipo: Equipo) -> bool:
+    code_fold = _fold_text(equipo.codigo_interno)
+    name_fold = _fold_text(equipo.nombre)
+    ev_text = _fold_text(
+        f"{evento.equipo or ''} {evento.mensaje_original} {evento.resumen_tecnico}"
+    )
+    if code_fold and code_fold in ev_text:
+        return True
+    if name_fold and name_fold in ev_text:
+        return True
+
+    # También contemplar coincidencias por unidad numerada (ej. "Grúa Auxiliar 2" <-> "Grúa 2")
+    eq_units = _extract_equipment_units(name_fold)
+    ev_units = _extract_equipment_units(ev_text)
+    if eq_units and ev_units and (eq_units & ev_units):
+        return True
+
+    # Coincidencia por tokens clave del nombre (excluyendo palabras genéricas)
+    name_tokens = _extract_sig_tokens(name_fold)
+    if len(name_tokens) >= 2:
+        ev_tokens = _extract_sig_tokens(ev_text)
+        if len(name_tokens & ev_tokens) >= 2:
+            return True
+    return False
+
+
+async def _get_assigned_pozo_ids(db: AsyncSession, user: Usuario) -> set[int]:
+    if user.rol in {"GERENCIA", "ADMIN"}:
+        res = await db.execute(select(Pozo.id))
+        return {row[0] for row in res.all()}
+    res = await db.execute(
+        select(AsignacionPozo.pozo_id).where(AsignacionPozo.usuario_id == user.id)
+    )
+    return {row[0] for row in res.all()}
+
+
+@app.get("/api/equipos")
+async def list_equipos(
+    pozo_id: int | None = None,
+    q: str | None = None,
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    allowed_pozo_ids = await _get_assigned_pozo_ids(db, user)
+
+    if pozo_id is not None and user.rol not in {"GERENCIA", "ADMIN"} and pozo_id not in allowed_pozo_ids:
+        log_security_event(
+            "idor_equipos_list_denied",
+            legajo=user.legajo,
+            rol=user.rol,
+            pozo_id=pozo_id,
+        )
+        raise HTTPException(status_code=403, detail="No tenés acceso asignado a ese pozo.")
+
+    pozos_res = await db.execute(select(Pozo))
+    pozos_by_id = {p.id: p for p in pozos_res.scalars().all()}
+
+    stmt = select(Equipo).order_by(Equipo.created_at.desc(), Equipo.id.desc())
+    if pozo_id is not None:
+        stmt = stmt.where(Equipo.pozo_id == pozo_id)
+
+    res = await db.execute(stmt)
+    equipos = list(res.scalars().all())
+
+    # IDOR: personal de campo solo ve equipos de sus pozos asignados o sin asignar
+    if user.rol not in {"GERENCIA", "ADMIN"}:
+        equipos = [
+            eq for eq in equipos if eq.pozo_id is None or eq.pozo_id in allowed_pozo_ids
+        ]
+
+    if q and q.strip():
+        q_fold = _fold_text(q)
+        equipos = [
+            eq
+            for eq in equipos
+            if q_fold in _fold_text(eq.nombre)
+            or q_fold in _fold_text(eq.codigo_interno)
+            or q_fold in _fold_text(eq.marca_modelo or "")
+            or q_fold in _fold_text(eq.numero_serie or "")
+            or q_fold in _fold_text(eq.categoria)
+        ]
+
+    return {
+        "equipos": [_serialize_equipo(eq, pozos_by_id.get(eq.pozo_id)) for eq in equipos],
+        "puede_editar": user.rol in EQUIPO_WRITE_ROLES,
+    }
+
+
+@app.post("/api/equipos")
+async def create_equipo(
+    payload: CreateEquipoRequest,
+    request: Request,
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    if user.rol not in EQUIPO_WRITE_ROLES:
+        log_security_event(
+            "rbac_forbidden_equipo_create",
+            ip=get_client_ip(request),
+            legajo=user.legajo,
+            rol=user.rol,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Solo MANTENIMIENTO, SUPERVISOR o ADMIN pueden dar de alta equipos.",
+        )
+
+    codigo_norm = limpiarTextoPlano(payload.codigo_interno).upper()
+    nombre_clean = limpiarTextoPlano(payload.nombre)
+    if len(codigo_norm) < 2 or len(nombre_clean) < 2:
+        raise HTTPException(status_code=400, detail="Código interno y nombre son obligatorios.")
+
+    dup = await db.execute(
+        select(Equipo).where(func.upper(Equipo.codigo_interno) == codigo_norm)
+    )
+    if dup.scalar_one_or_none():
+        raise HTTPException(
+            status_code=409,
+            detail=f"Ya existe un equipo con código interno {codigo_norm}.",
+        )
+
+    target_pozo: Pozo | None = None
+    if payload.pozo_id is not None:
+        target_pozo = await db.get(Pozo, payload.pozo_id)
+        if not target_pozo:
+            raise HTTPException(status_code=404, detail="Pozo asignado no encontrado.")
+        if user.rol != "ADMIN":
+            await _check_well_access(db, user, target_pozo, require_write=True)
+
+    equipo = Equipo(
+        qr_token=uuid.uuid4().hex,
+        codigo_interno=codigo_norm,
+        nombre=nombre_clean,
+        categoria=payload.categoria,
+        marca_modelo=limpiarTextoPlano(payload.marca_modelo or "") or None,
+        numero_serie=limpiarTextoPlano(payload.numero_serie or "") or None,
+        fecha_compra=payload.fecha_compra,
+        proximo_mantenimiento=payload.proximo_mantenimiento,
+        estado=payload.estado,
+        pozo_id=target_pozo.id if target_pozo else None,
+        notas_tecnicas=limpiarTextoPlano(payload.notas_tecnicas or "") or None,
+    )
+    db.add(equipo)
+    await db.commit()
+    await db.refresh(equipo)
+
+    return {"status": "ok", "equipo": _serialize_equipo(equipo, target_pozo)}
+
+
+@app.patch("/api/equipos/{equipo_id}")
+async def update_equipo(
+    equipo_id: int,
+    payload: UpdateEquipoRequest,
+    request: Request,
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    if user.rol not in EQUIPO_WRITE_ROLES:
+        log_security_event(
+            "rbac_forbidden_equipo_update",
+            ip=get_client_ip(request),
+            legajo=user.legajo,
+            rol=user.rol,
+            equipo_id=equipo_id,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Solo MANTENIMIENTO, SUPERVISOR o ADMIN pueden editar equipos.",
+        )
+
+    equipo = await db.get(Equipo, equipo_id)
+    if not equipo:
+        raise HTTPException(status_code=404, detail="Equipo no encontrado.")
+
+    if equipo.pozo_id is not None and user.rol != "ADMIN":
+        cur_pozo = await db.get(Pozo, equipo.pozo_id)
+        if cur_pozo:
+            await _check_well_access(db, user, cur_pozo, require_write=True)
+
+    if payload.nombre is not None:
+        nombre_clean = limpiarTextoPlano(payload.nombre)
+        if len(nombre_clean) >= 2:
+            equipo.nombre = nombre_clean
+    if payload.categoria is not None:
+        equipo.categoria = payload.categoria
+    if payload.marca_modelo is not None:
+        equipo.marca_modelo = limpiarTextoPlano(payload.marca_modelo) or None
+    if payload.numero_serie is not None:
+        equipo.numero_serie = limpiarTextoPlano(payload.numero_serie) or None
+    if "fecha_compra" in payload.model_fields_set:
+        equipo.fecha_compra = payload.fecha_compra
+    if "proximo_mantenimiento" in payload.model_fields_set:
+        equipo.proximo_mantenimiento = payload.proximo_mantenimiento
+    if payload.estado is not None:
+        equipo.estado = payload.estado
+    if "notas_tecnicas" in payload.model_fields_set:
+        equipo.notas_tecnicas = limpiarTextoPlano(payload.notas_tecnicas or "") or None
+    if "pozo_id" in payload.model_fields_set:
+        if payload.pozo_id is None:
+            equipo.pozo_id = None
+        else:
+            new_pozo = await db.get(Pozo, payload.pozo_id)
+            if not new_pozo:
+                raise HTTPException(status_code=404, detail="Pozo destino no encontrado.")
+            if user.rol != "ADMIN":
+                await _check_well_access(db, user, new_pozo, require_write=True)
+            equipo.pozo_id = new_pozo.id
+
+    await db.commit()
+    await db.refresh(equipo)
+
+    pozo_rel = await db.get(Pozo, equipo.pozo_id) if equipo.pozo_id else None
+    return {"status": "ok", "equipo": _serialize_equipo(equipo, pozo_rel)}
+
+
+@app.get("/api/equipos/qr/{qr_token}")
+async def get_equipo_by_qr(
+    qr_token: str,
+    user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    token_clean = qr_token.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", token_clean):
+        raise HTTPException(status_code=400, detail="Token QR inválido.")
+
+    res = await db.execute(select(Equipo).where(Equipo.qr_token == token_clean))
+    equipo = res.scalar_one_or_none()
+    if not equipo:
+        # También permitir búsqueda directa por código interno si el operario lo ingresó manualmente
+        res_code = await db.execute(
+            select(Equipo).where(func.upper(Equipo.codigo_interno) == token_clean.upper())
+        )
+        equipo = res_code.scalar_one_or_none()
+    if not equipo:
+        raise HTTPException(status_code=404, detail="Equipo no encontrado para el código QR escaneado.")
+
+    pozo: Pozo | None = await db.get(Pozo, equipo.pozo_id) if equipo.pozo_id else None
+    if pozo is not None and user.rol not in {"GERENCIA", "ADMIN"}:
+        await _check_well_access(db, user, pozo, require_write=False)
+
+    # Recuperar los últimos 10 eventos de bitácora del pozo donde figure este equipo o su código interno
+    historial_eventos: list[dict] = []
+    if pozo is not None:
+        turnos_res = await db.execute(select(Turno.id).where(Turno.pozo_id == pozo.id))
+        turno_ids = [row[0] for row in turnos_res.all()]
+        if turno_ids:
+            ev_res = await db.execute(
+                select(Evento)
+                .where(Evento.turno_id.in_(turno_ids))
+                .order_by(Evento.created_at.desc(), Evento.id.desc())
+                .limit(100)
+            )
+            for ev in ev_res.scalars().all():
+                if _event_matches_equipo(ev, equipo):
+                    historial_eventos.append(_serialize_evento(ev))
+                    if len(historial_eventos) >= 10:
+                        break
+    else:
+        allowed_pozo_ids = await _get_assigned_pozo_ids(db, user)
+        if allowed_pozo_ids:
+            turnos_res = await db.execute(
+                select(Turno.id).where(Turno.pozo_id.in_(allowed_pozo_ids))
+            )
+            turno_ids = [row[0] for row in turnos_res.all()]
+            if turno_ids:
+                ev_res = await db.execute(
+                    select(Evento)
+                    .where(Evento.turno_id.in_(turno_ids))
+                    .order_by(Evento.created_at.desc(), Evento.id.desc())
+                    .limit(100)
+                )
+                for ev in ev_res.scalars().all():
+                    if _event_matches_equipo(ev, equipo):
+                        historial_eventos.append(_serialize_evento(ev))
+                        if len(historial_eventos) >= 10:
+                            break
+
+    return {
+        "equipo": _serialize_equipo(equipo, pozo),
+        "eventos": historial_eventos,
+        "puede_editar": user.rol in EQUIPO_WRITE_ROLES,
     }
 
 

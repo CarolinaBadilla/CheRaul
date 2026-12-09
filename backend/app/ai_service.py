@@ -724,7 +724,7 @@ async def answer_management_query(
     clean_context = sanitize_pii(context).strip()
     rol_norm = (user_rol or "GERENCIA").upper()
 
-    if rol_norm in {"SUPERVISOR", "HSE"}:
+    if rol_norm in {"SUPERVISOR", "HSE", "MANTENIMIENTO"}:
         tone_block = (
             f"Le hablás a {user_nombre or 'un compañero de guardia'} (rol {rol_norm}) en tono operativo de campo, "
             "directo entre compañeros de turno. NUNCA le hables como a Gerencia ni menciones costos en USD ni montos financieros."

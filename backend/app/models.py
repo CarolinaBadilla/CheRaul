@@ -1,7 +1,7 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -41,8 +41,11 @@ class Usuario(Base):
     dni: Mapped[str | None] = mapped_column(String(32), unique=True, index=True, nullable=True)
     nombre: Mapped[str] = mapped_column(String(120), nullable=False)
     cargo: Mapped[str] = mapped_column(String(120), nullable=False)
-    rol: Mapped[str] = mapped_column(String(32), nullable=False)  # SUPERVISOR | HSE | GERENCIA
+    rol: Mapped[str] = mapped_column(
+        String(32), nullable=False
+    )  # SUPERVISOR | HSE | MANTENIMIENTO | GERENCIA | ADMIN
     pin_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    activo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, server_default=func.now(), nullable=False
     )
@@ -148,3 +151,27 @@ class SOP(Base):
     categoria: Mapped[str] = mapped_column(String(32), nullable=False)
     contenido: Mapped[str] = mapped_column(Text, nullable=False)
     embedding: Mapped[list[float] | None] = mapped_column(Vector(1536), nullable=True)
+
+
+class Equipo(Base):
+    __tablename__ = "equipos"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    qr_token: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    codigo_interno: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    nombre: Mapped[str] = mapped_column(String(160), nullable=False)
+    categoria: Mapped[str] = mapped_column(String(64), nullable=False)
+    marca_modelo: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    numero_serie: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    fecha_compra: Mapped[date | None] = mapped_column(Date, nullable=True)
+    proximo_mantenimiento: Mapped[date | None] = mapped_column(Date, nullable=True)
+    estado: Mapped[str] = mapped_column(String(32), nullable=False, default="OPERATIVO")
+    pozo_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("pozos.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    notas_tecnicas: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, server_default=func.now(), nullable=False
+    )
+
+    pozo: Mapped["Pozo | None"] = relationship()
