@@ -12,9 +12,9 @@ from typing import Literal
 from xml.sax.saxutils import escape as xml_escape
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from reportlab.lib import colors
@@ -40,13 +40,22 @@ from app.database import AsyncSessionLocal, get_db, init_db
 from app.models import Alerta, AsignacionPozo, Evento, Pozo, SOP, Turno, Usuario
 from app.security import (
     UPLOAD_DIR,
+    api_rate_limiter,
     compute_hash,
     create_auth_token,
+    get_client_ip,
     get_current_user,
     hash_pin,
+    is_bcrypt_hash,
+    is_legacy_pbkdf2_hash,
+    log_security_event,
+    login_rate_limiter,
+    needs_pin_rehash,
     require_gerencia,
     sanitize_pii,
     validate_and_save_image,
+    validate_audio_base64,
+    validate_foto_url,
     verify_pin_hash,
 )
 
@@ -253,13 +262,17 @@ async def _ensure_default_seed() -> None:
             await _seed_demo_data(db)
             return
 
-        # Backfill de DNI en instalaciones previas para habilitar login por DNI de inmediato
+        # Backfill de DNI y migración automática de PINs legacy en texto plano a bcrypt
         users_res = await db.execute(select(Usuario))
         updated = False
         for usr in users_res.scalars().all():
             if not usr.dni and usr.legajo in DEFAULT_USER_DNIS:
                 usr.dni = DEFAULT_USER_DNIS[usr.legajo]
                 updated = True
+            if usr.pin_hash and not is_bcrypt_hash(usr.pin_hash) and not is_legacy_pbkdf2_hash(usr.pin_hash):
+                usr.pin_hash = hash_pin(usr.pin_hash, usr.legajo)
+                updated = True
+                log_security_event("legacy_plaintext_pin_migrated", level="info", legajo=usr.legajo)
         if updated:
             await db.commit()
 
@@ -272,13 +285,23 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Che, Raúl API", version="2.0.0", lifespan=lifespan)
+_is_dev = not settings.is_production
+app = FastAPI(
+    title="Che, Raúl API",
+    version="2.0.0",
+    lifespan=lifespan,
+    docs_url="/docs" if _is_dev else None,
+    redoc_url="/redoc" if _is_dev else None,
+    openapi_url="/openapi.json" if _is_dev else None,
+)
 
 allowed_origins = [
     origin.strip()
     for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",")
-    if origin.strip()
+    if origin.strip() and origin.strip() != "*"
 ]
+if not allowed_origins:
+    allowed_origins = ["http://localhost:3000"]
 
 app.add_middleware(
     CORSMiddleware,
@@ -287,6 +310,33 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Demo-Pin", "X-User-Legajo", "X-User-Pin"],
 )
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault(
+        "Permissions-Policy",
+        "camera=(self), microphone=(self), geolocation=()",
+    )
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception(
+        "Unhandled server exception on %s %s: %s",
+        request.method,
+        request.url.path,
+        type(exc).__name__,
+    )
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Error interno del servidor."},
+    )
 
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
@@ -312,27 +362,27 @@ def _digits_only(value: str) -> str:
 class ChatRequest(BaseModel):
     turno_id: int | None = None
     pozo_id: int | None = None
-    operador: str | None = None
+    operador: str | None = Field(default=None, max_length=120)
     rol: Literal["supervisor", "gerencia"] | None = None
     modo: Literal["reporte", "consulta", "RELEVO", "REPORTE", "CONSULTA"] | None = None
-    texto: str = ""
+    texto: str = Field(default="", max_length=1000)
     audio_b64: str | None = None
-    mime_type: str | None = None
-    foto_url: str | None = None
+    mime_type: str | None = Field(default=None, max_length=64)
+    foto_url: str | None = Field(default=None, max_length=255)
     draft_event: dict | None = None
 
 
 class ConfirmEventoRequest(BaseModel):
     pozo_id: int | None = None
     turno_id: int | None = None
-    categoria: str = "ENERGIA"
-    equipo: str = "Por confirmar"
+    categoria: str = Field(default="ENERGIA", max_length=32)
+    equipo: str = Field(default="Por confirmar", max_length=120)
     estado: Literal["ABIERTO", "CERRADO"] = "ABIERTO"
     es_cierre_o_normalizacion: bool = False
-    npt_minutos: int = Field(default=0, ge=0)
-    resumen_tecnico: str = Field(..., min_length=3)
-    mensaje_original: str = Field(..., min_length=1)
-    foto_url: str | None = None
+    npt_minutos: int = Field(default=0, ge=0, le=100000)
+    resumen_tecnico: str = Field(..., min_length=3, max_length=2000)
+    mensaje_original: str = Field(..., min_length=1, max_length=2000)
+    foto_url: str | None = Field(default=None, max_length=255)
     alerta: dict | None = None
 
 
@@ -373,7 +423,7 @@ class UpdatePozoRequest(BaseModel):
 
 
 class TTSRequest(BaseModel):
-    text: str = Field(..., min_length=1, max_length=4000)
+    text: str = Field(..., min_length=1, max_length=2000)
 
 
 def _prepare_tts_text(raw: str) -> str:
@@ -591,6 +641,12 @@ async def _check_well_access(
 ) -> bool:
     """Valida lectura/escritura sobre el pozo. Devuelve asignacion_activa."""
     if pozo.estado == "CERRADO" and require_write:
+        log_security_event(
+            "well_write_blocked_closed",
+            legajo=user.legajo,
+            rol=user.rol,
+            pozo=pozo.codigo,
+        )
         raise HTTPException(
             status_code=403,
             detail="Pozo cerrado: solo se permiten consultas históricas y exportación de PDF.",
@@ -598,6 +654,11 @@ async def _check_well_access(
 
     if user.rol == "GERENCIA":
         if require_write:
+            log_security_event(
+                "well_write_blocked_gerencia",
+                legajo=user.legajo,
+                pozo=pozo.codigo,
+            )
             raise HTTPException(
                 status_code=403,
                 detail="El rol GERENCIA opera en modo consulta y administración sobre el pozo.",
@@ -612,12 +673,24 @@ async def _check_well_access(
     )
     asig = res.scalar_one_or_none()
     if not asig:
+        log_security_event(
+            "idor_well_access_denied",
+            legajo=user.legajo,
+            rol=user.rol,
+            pozo_id=pozo.id,
+        )
         raise HTTPException(
             status_code=403,
             detail=f"No tenés acceso asignado al pozo {pozo.codigo}.",
         )
 
     if require_write and not asig.activa:
+        log_security_event(
+            "well_write_blocked_historical",
+            legajo=user.legajo,
+            rol=user.rol,
+            pozo=pozo.codigo,
+        )
         raise HTTPException(
             status_code=403,
             detail=f"Tu asignación en {pozo.codigo} es histórica (solo lectura).",
@@ -720,9 +793,10 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
     sops_path = DATA_DIR / "sops_vaca_muerta.json"
 
     if not sops_path.exists():
+        logger.error("Archivo de reglas operativas faltante en %s", DATA_DIR)
         raise HTTPException(
             status_code=500,
-            detail=f"No se encontraron las reglas operativas en {DATA_DIR}.",
+            detail="No se pudieron cargar las reglas operativas del sistema.",
         )
 
     sops_data = json.loads(sops_path.read_text(encoding="utf-8"))
@@ -875,19 +949,28 @@ async def health() -> dict:
 
 
 @app.get("/api/auth/operators")
-async def auth_operators(db: AsyncSession = Depends(get_db)) -> dict:
+async def auth_operators(
+    _user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
     res = await db.execute(select(Usuario.nombre).order_by(Usuario.id.asc()))
     return {"operadores": [row[0] for row in res.all()]}
 
 
 @app.post("/api/auth/login")
-async def auth_login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> dict:
+async def auth_login(
+    payload: LoginRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    client_ip = get_client_ip(request)
     raw_id = (payload.identificador or payload.dni or payload.legajo or payload.nombre or "").strip()
     if len(raw_id) < 2:
         raise HTTPException(status_code=400, detail="Ingresá tu DNI o Legajo.")
 
     q_fold = _fold_text(raw_id)
     q_digits = _digits_only(raw_id)
+    login_rate_limiter.check_blocked(client_ip, q_fold)
 
     res = await db.execute(select(Usuario).order_by(Usuario.id.asc()))
     all_users = list(res.scalars().all())
@@ -909,7 +992,16 @@ async def auth_login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) 
         None,
     )
     if not matched_user:
+        login_rate_limiter.record_failure(client_ip, q_fold)
+        log_security_event("login_failed", ip=client_ip, identifier=q_fold[:40])
         raise HTTPException(status_code=401, detail="DNI, Legajo o PIN incorrecto.")
+
+    login_rate_limiter.reset(client_ip, q_fold)
+    # Migración transparente a bcrypt para hashes PBKDF2 o legacy existentes
+    if needs_pin_rehash(matched_user.pin_hash):
+        matched_user.pin_hash = hash_pin(payload.pin, matched_user.legajo)
+        await db.commit()
+        log_security_event("pin_migrated_to_bcrypt", level="info", legajo=matched_user.legajo)
 
     pozo_default, pozos_disponibles = await _get_pozos_for_user(db, matched_user)
     token = create_auth_token(matched_user.id, matched_user.legajo, matched_user.rol)
@@ -937,15 +1029,23 @@ async def auth_me(
 
 @app.post("/api/upload-photo")
 async def upload_photo(
+    request: Request,
     file: UploadFile = File(...),
     pozo_id: int | None = Form(default=None),
     user: Usuario = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    api_rate_limiter.enforce(
+        "upload_photo",
+        f"u:{user.id}:{get_client_ip(request)}",
+        max_requests=20,
+        window_seconds=60,
+    )
     if pozo_id is not None:
         pozo, _turno = await _resolve_pozo_and_turno(db, pozo_id=pozo_id)
         await _check_well_access(db, user, pozo, require_write=True)
     elif user.rol == "GERENCIA":
+        log_security_event("upload_blocked_gerencia", legajo=user.legajo)
         raise HTTPException(
             status_code=403,
             detail="El rol GERENCIA no puede adjuntar evidencia operativa de campo.",
@@ -967,6 +1067,9 @@ async def _process_chat_request(
     if not payload.texto.strip() and not payload.audio_b64:
         raise HTTPException(status_code=400, detail="Debés enviar texto o audio.")
 
+    safe_foto_url = validate_foto_url(payload.foto_url)
+    validate_audio_base64(payload.audio_b64)
+
     modo_norm = (payload.modo or "").strip().lower()
     is_consulta = modo_norm in {"consulta", "relevo"} or (
         not modo_norm and (payload.rol == "gerencia" or user.rol == "GERENCIA")
@@ -982,7 +1085,11 @@ async def _process_chat_request(
         try:
             transcripcion = await transcribe_audio(payload.audio_b64, payload.mime_type)
         except (RuntimeError, httpx.HTTPError, ValueError) as exc:
-            raise HTTPException(status_code=502, detail=f"Error al transcribir audio: {exc}") from exc
+            logger.error("Error al transcribir audio (%s): %s", type(exc).__name__, exc)
+            raise HTTPException(
+                status_code=502,
+                detail="No se pudo transcribir el audio en este momento. Intentá nuevamente.",
+            ) from exc
 
         if not transcripcion or len(transcripcion.strip()) < 3:
             raise HTTPException(
@@ -995,6 +1102,7 @@ async def _process_chat_request(
             if effective_text
             else transcripcion.strip()
         )
+        effective_text = effective_text[:1000]
 
     if is_consulta:
         if not effective_text:
@@ -1008,7 +1116,11 @@ async def _process_chat_request(
                 user_nombre=user.nombre,
             )
         except (RuntimeError, httpx.HTTPError, ValueError) as exc:
-            raise HTTPException(status_code=502, detail=f"Error al procesar con IA: {exc}") from exc
+            logger.error("Error en consulta IA (%s): %s", type(exc).__name__, exc)
+            raise HTTPException(
+                status_code=502,
+                detail="Error temporal al consultar el asistente. Intentá nuevamente.",
+            ) from exc
         return {
             "rol": user.rol.lower(),
             "modo": "consulta",
@@ -1070,12 +1182,19 @@ async def _process_chat_request(
     except HTTPException:
         raise
     except (RuntimeError, httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(status_code=502, detail=f"Error al procesar con IA: {exc}") from exc
+        logger.error("Error al extraer evento con IA (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=502,
+            detail="Error temporal al procesar el reporte con el asistente. Intentá nuevamente.",
+        ) from exc
 
-    attached_photo = payload.foto_url or (
+    draft_foto_raw = (
         active_draft.get("foto_url")
         if isinstance(active_draft, dict) and not ai_result.get("nuevo_tema")
         else None
+    )
+    attached_photo = safe_foto_url or validate_foto_url(
+        str(draft_foto_raw) if draft_foto_raw else None
     )
 
     structured_payload = {
@@ -1134,18 +1253,32 @@ async def _process_chat_request(
 @app.post("/api/chat")
 async def chat(
     payload: ChatRequest,
+    request: Request,
     user: Usuario = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    api_rate_limiter.enforce(
+        "chat",
+        f"u:{user.id}:{get_client_ip(request)}",
+        max_requests=30,
+        window_seconds=60,
+    )
     return await _process_chat_request(payload, user, db)
 
 
 @app.post("/api/chat/audio")
 async def chat_audio(
     payload: ChatRequest,
+    request: Request,
     user: Usuario = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    api_rate_limiter.enforce(
+        "chat_audio",
+        f"u:{user.id}:{get_client_ip(request)}",
+        max_requests=20,
+        window_seconds=60,
+    )
     if not payload.audio_b64:
         raise HTTPException(status_code=400, detail="No se detectó voz clara en el audio")
     return await _process_chat_request(payload, user, db)
@@ -1162,6 +1295,7 @@ async def confirmar_evento(
     )
     await _check_well_access(db, user, pozo, require_write=True)
     _DRAFT_EVENTS_STORE.pop((user.id, pozo.id), None)
+    safe_foto_url = validate_foto_url(payload.foto_url)
 
     resumen_clean = clean_plain_text(payload.resumen_tecnico)
     equipo_clean = clean_plain_text(payload.equipo) or "Por confirmar"
@@ -1216,7 +1350,7 @@ async def confirmar_evento(
         resumen_tecnico=resumen_clean,
         categoria=categoria_final,
         npt_minutos=payload.npt_minutos,
-        foto_url=payload.foto_url,
+        foto_url=safe_foto_url,
         hash_integridad=hash_integridad,
         embedding=embedding,
     )
@@ -1792,9 +1926,21 @@ async def seed_demo(
 @app.post("/api/telemetry/mock")
 async def telemetry_mock(
     payload: TelemetryMockRequest,
+    request: Request,
     user: Usuario = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    if user.rol != "SUPERVISOR":
+        log_security_event(
+            "rbac_forbidden_iot",
+            ip=get_client_ip(request),
+            legajo=user.legajo,
+            rol=user.rol,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="El simulador IoT está habilitado únicamente para el rol SUPERVISOR.",
+        )
     pozo, turno = await _resolve_pozo_and_turno(
         db, pozo_id=payload.pozo_id, turno_id=payload.turno_id
     )
@@ -2217,10 +2363,16 @@ async def admin_update_pozo(
 @app.post("/api/tts")
 async def synthesize_speech(
     payload: TTSRequest,
+    request: Request,
     user: Usuario = Depends(get_current_user),
 ) -> StreamingResponse:
+    api_rate_limiter.enforce(
+        "tts",
+        f"u:{user.id}:{get_client_ip(request)}",
+        max_requests=30,
+        window_seconds=60,
+    )
     # Identidad de voz fija del asistente "Che, Raúl" sin depender del usuario ni del rol
-    _ = user
     texto_limpio = _prepare_tts_text(payload.text)
     if not texto_limpio:
         raise HTTPException(status_code=400, detail="No hay texto válido para sintetizar.")
@@ -2231,17 +2383,20 @@ async def synthesize_speech(
         communicate = edge_tts.Communicate(texto_limpio, "es-AR-TomasNeural", rate="+12%")
         raw_stream = communicate.stream()
 
-        # Esperar solo el primer chunk para validar conectividad y arrancar el streaming de inmediato
-        first_audio_chunk: bytes | None = None
-        async for chunk in raw_stream:
-            if chunk.get("type") == "audio" and chunk.get("data"):
-                first_audio_chunk = chunk["data"]
-                break
+        async def _next_audio_chunk(stream_iter, timeout_s: float) -> bytes | None:
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(stream_iter.__anext__(), timeout=timeout_s)
+                except StopAsyncIteration:
+                    return None
+                if chunk.get("type") == "audio" and chunk.get("data"):
+                    return chunk["data"]
+
+        # Esperar el primer chunk con timeout estricto para evitar bloqueos de workers
+        first_audio_chunk = await _next_audio_chunk(raw_stream, timeout_s=15.0)
 
         if not first_audio_chunk:
-            err_msg = "[TTS edge-tts ERROR] No se recibieron chunks de audio de es-AR-TomasNeural."
-            logger.error(err_msg)
-            print(err_msg, flush=True)
+            logger.error("[TTS edge-tts ERROR] No se recibieron chunks de audio de es-AR-TomasNeural.")
             raise HTTPException(
                 status_code=503,
                 detail="Servicio de síntesis de voz temporalmente no disponible.",
@@ -2249,9 +2404,14 @@ async def synthesize_speech(
 
         async def audio_stream():
             yield first_audio_chunk
-            async for chunk in raw_stream:
-                if chunk.get("type") == "audio" and chunk.get("data"):
-                    yield chunk["data"]
+            try:
+                while True:
+                    next_chunk = await _next_audio_chunk(raw_stream, timeout_s=10.0)
+                    if next_chunk is None:
+                        break
+                    yield next_chunk
+            except (TimeoutError, asyncio.TimeoutError):
+                logger.warning("[TTS edge-tts TIMEOUT] Stream interrumpido por timeout de chunk.")
 
         return StreamingResponse(
             audio_stream(),
@@ -2263,10 +2423,14 @@ async def synthesize_speech(
         )
     except HTTPException:
         raise
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        logger.error("[TTS edge-tts TIMEOUT] Timeout esperando primer chunk de audio.")
+        raise HTTPException(
+            status_code=503,
+            detail="Servicio de síntesis de voz temporalmente no disponible.",
+        ) from exc
     except Exception as exc:
-        err_msg = f"[TTS edge-tts EXCEPTION] {type(exc).__name__}: {exc}"
-        logger.error(err_msg)
-        print(err_msg, flush=True)
+        logger.error("[TTS edge-tts EXCEPTION] %s: %s", type(exc).__name__, exc)
         raise HTTPException(
             status_code=503,
             detail="Servicio de síntesis de voz temporalmente no disponible.",
