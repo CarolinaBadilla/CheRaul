@@ -41,6 +41,7 @@ import {
 import AudioRecorder from "@/components/AudioRecorder";
 import BrandLogo, { BrandIsotype } from "@/components/BrandLogo";
 import OfflineQueueBanner, {
+  OFFLINE_QUEUE_KEY,
   enqueueOfflineMessage,
 } from "@/components/OfflineQueueBanner";
 
@@ -1091,6 +1092,7 @@ export default function HomePage() {
 
   const handleSeedDemo = async () => {
     if (!auth) return;
+    stopPlayback();
     setMobileMenuOpen(false);
     setBusyAction("seed");
     setStatusBanner(null);
@@ -1101,6 +1103,10 @@ export default function HomePage() {
       });
       if (!resp.ok) throw new Error("No se pudo reiniciar la demo.");
       const result = await resp.json();
+
+      // Limpiar cualquier reporte pendiente en cola offline local
+      window.localStorage.removeItem(OFFLINE_QUEUE_KEY);
+      setQueueVersion((v) => v + 1);
 
       const nextToken = result.token || auth.token;
       const nextPozos: PozoOption[] = result.pozos_disponibles || auth.pozosDisponibles;
@@ -1119,6 +1125,9 @@ export default function HomePage() {
       setPendingPhotoUrl(null);
       setDraftEvent(null);
       setPendingConfirmation(null);
+      setAudioNotice(null);
+      setHseChecksByWell({});
+      setAxisFilter("TODOS");
       setInputText("");
       setChatMode(defaultWell?.solo_lectura ? "consulta" : "reporte");
 
@@ -1129,12 +1138,12 @@ export default function HomePage() {
         await fetchAdminOverview(nextToken);
       }
 
-      setStatusBanner("Escenario Vaca Muerta reiniciado correctamente.");
+      setStatusBanner("Pozos reiniciados en cero (VERDE · Normal).");
       const seedNotice: ChatMessage = {
         id: `seed-${Date.now()}`,
         sender: "system",
         author: "Inicio de Turno",
-        text: `Turno reiniciado con ${result.pozos_cargados} pozos y reglas operativas cargadas.`,
+        text: "Pozo reiniciado en cero: 0 eventos, 0 alertas y operación en estado VERDE · Normal.",
         timestamp: new Date().toISOString(),
       };
       setMensajesReportar(defaultWell ? { [defaultWell.id]: [seedNotice] } : {});

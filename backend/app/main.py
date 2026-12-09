@@ -238,22 +238,20 @@ class TTSRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=4000)
 
 
-def _prepare_tts_text(raw: str, max_chars: int = 320) -> str:
+def _prepare_tts_text(raw: str) -> str:
     cleaned = sanitize_pii(limpiarTextoPlano(raw or ""))
-    # Eliminar hashes SHA-256 explícitos o cadenas hexadecimales largas
+    # Eliminar hashes SHA-256 entre paréntesis o sueltos y cadenas hexadecimales largas
+    cleaned = re.sub(
+        r"\(\s*(?:SHA-?256\s*[:#-]?\s*)?#?[0-9a-fA-F]{8,64}\s*\)",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
     cleaned = re.sub(r"\bSHA-?256\s*[:#-]?\s*[0-9a-fA-F]{8,64}\b", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"#?[0-9a-fA-F]{16,64}\b", "", cleaned)
-    # Limpiar símbolos markdown y caracteres ruidosos para lectura en voz alta
+    # Limpiar símbolos markdown/técnicos manteniendo el texto completo sin truncamiento
     cleaned = re.sub(r"[*#_`~>]+", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if len(cleaned) > max_chars:
-        window = cleaned[:max_chars]
-        last_dot = window.rfind(".")
-        if last_dot >= 40:
-            cleaned = window[: last_dot + 1].strip()
-        else:
-            truncated = window.rsplit(" ", 1)[0].strip()
-            cleaned = truncated if len(truncated) >= max_chars // 2 else window.strip()
     return cleaned
 
 
@@ -581,16 +579,14 @@ async def _build_rag_context(db: AsyncSession, pozo: Pozo, turno: Turno, query_t
 
 async def _seed_demo_data(db: AsyncSession) -> dict:
     sops_path = DATA_DIR / "sops_vaca_muerta.json"
-    seed_path = DATA_DIR / "demo_seed.json"
 
-    if not sops_path.exists() or not seed_path.exists():
+    if not sops_path.exists():
         raise HTTPException(
             status_code=500,
-            detail=f"No se encontraron archivos seed en {DATA_DIR}.",
+            detail=f"No se encontraron las reglas operativas en {DATA_DIR}.",
         )
 
     sops_data = json.loads(sops_path.read_text(encoding="utf-8"))
-    seed_data = json.loads(seed_path.read_text(encoding="utf-8"))
 
     await db.execute(
         text(
@@ -719,144 +715,7 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
             )
         )
 
-    # 5. Eventos y alertas de los 3 pozos
-    aguada_defaults = [
-        ("Manifold de alta presión - Línea 3", "CERRADO"),
-        ("Tolva / Izaje de cajas de arena", "ABIERTO"),
-        ("Tolva de arena / Acceso ripio km 4", "ABIERTO"),
-    ]
-    eventos_seed_all: list[tuple[int, dict]] = []
-    for idx, ev in enumerate(seed_data.get("eventos", [])):
-        ev_copy = dict(ev)
-        if idx < len(aguada_defaults):
-            ev_copy.setdefault("equipo", aguada_defaults[idx][0])
-            ev_copy.setdefault("estado", aguada_defaults[idx][1])
-        eventos_seed_all.append((turno_aguada.id, ev_copy))
-
-    # Eventos históricos para el pozo cerrado PAD-LOMA-CAMPANA-12
-    eventos_seed_all.extend(
-        [
-            (
-                turno_loma.id,
-                {
-                    "operador": "Martín Pereyra",
-                    "usuario_rol": "supervisor",
-                    "equipo": "Manifold SET-02",
-                    "estado": "CERRADO",
-                    "mensaje_original": "Cerramos la etapa 24 en Loma Campana 12 sin novedades de presión. Se ejecutó desplazamiento final y aislamiento LOTO del manifold.",
-                    "resumen_tecnico": "Finalización de etapa 24 en SET-02 (PAD-LOMA-CAMPANA-12) con desplazamiento completo, purga a 0 psi y bloqueo LOTO para inicio de rig-down.",
-                    "categoria": "HSE",
-                    "npt_minutos": 0,
-                },
-            ),
-            (
-                turno_loma.id,
-                {
-                    "operador": "Facundo Ríos",
-                    "usuario_rol": "supervisor",
-                    "equipo": "Grúa y líneas de alta SET-02",
-                    "estado": "CERRADO",
-                    "mensaje_original": "Completamos desarme de líneas de alta y limpieza de locación con inspección HSE aprobada. Demora de 20 min esperando grúa por lluvia.",
-                    "resumen_tecnico": "Rig-down completo de líneas de alta presión y liberación HSE de locación en PAD-LOMA-CAMPANA-12. Demora menor de grúa por llovizna (NPT: 20 min).",
-                    "categoria": "HSE",
-                    "npt_minutos": 20,
-                },
-            ),
-        ]
-    )
-
-    # Eventos activos para PAD-BAJADA-DEL-PALO-07
-    eventos_seed_all.extend(
-        [
-            (
-                turno_bajada.id,
-                {
-                    "operador": "Luciana Benítez",
-                    "usuario_rol": "supervisor",
-                    "equipo": "Anemómetro y tolva Pad-07",
-                    "estado": "ABIERTO",
-                    "mensaje_original": "Inspección HSE en Bajada del Palo 07 antes de etapa 8: anemómetro en 46 km/h, zona roja delimitada y señalero en tolva en alerta amarilla.",
-                    "resumen_tecnico": "Control preventivo HSE previo a etapa 8 en SET-01 (PAD-BAJADA-DEL-PALO-07). Viento en 46 km/h bajo alerta amarilla con monitoreo cada 15 min según reglas operativas de la empresa.",
-                    "categoria": "HSE",
-                    "npt_minutos": 0,
-                },
-            ),
-            (
-                turno_bajada.id,
-                {
-                    "operador": "Luciana Benítez",
-                    "usuario_rol": "supervisor",
-                    "equipo": "Blender SET-01",
-                    "estado": "CERRADO",
-                    "mensaje_original": "Recalibración de sensor de densidad en blender de SET-01 antes de bombear arena 40/70 en etapa 8. Tomó 15 minutos.",
-                    "resumen_tecnico": "Calibración preventiva de densímetro en blender de SET-01 antes del inicio de etapa 8 (PAD-BAJADA-DEL-PALO-07). NPT registrado: 15 min.",
-                    "categoria": "ENERGIA",
-                    "npt_minutos": 15,
-                },
-            ),
-        ]
-    )
-
-    evento_embeddings = await asyncio.gather(
-        *[
-            get_embedding(f"{ev['categoria']} | {ev['resumen_tecnico']} | {ev['mensaje_original']}")
-            for _tid, ev in eventos_seed_all
-        ]
-    )
-
-    for (tid, ev_item), emb in zip(eventos_seed_all, evento_embeddings):
-        categoria_raw = _normalize_category(ev_item["categoria"])
-        resumen_clean = clean_plain_text(ev_item["resumen_tecnico"])
-        categoria, _ = apply_deterministic_rules(
-            ev_item["mensaje_original"], resumen_clean, categoria_raw, None
-        )
-        npt_minutos = int(ev_item.get("npt_minutos", 0))
-        hash_integridad = compute_hash(
-            f"{tid}|{ev_item['operador']}|{ev_item['mensaje_original']}|{resumen_clean}|{categoria}|{npt_minutos}"
-        )
-        db.add(
-            Evento(
-                turno_id=tid,
-                operador=ev_item["operador"],
-                usuario_rol=_normalize_role(ev_item.get("usuario_rol", "supervisor")),
-                equipo=ev_item.get("equipo", "Por confirmar"),
-                estado=ev_item.get("estado", "CERRADO"),
-                mensaje_original=ev_item["mensaje_original"],
-                resumen_tecnico=resumen_clean,
-                categoria=categoria,
-                npt_minutos=npt_minutos,
-                foto_url=ev_item.get("foto_url"),
-                hash_integridad=hash_integridad,
-                embedding=emb,
-            )
-        )
-
-    # Alertas iniciales
-    alertas_aguada = seed_data.get("alertas", [])
-    for al_item in alertas_aguada:
-        db.add(
-            Alerta(
-                turno_id=turno_aguada.id,
-                eje=_normalize_category(al_item["eje"]),
-                severidad=_normalize_severity(al_item["severidad"]),
-                titulo=clean_plain_text(al_item["titulo"]),
-                descripcion=clean_plain_text(al_item["descripcion"]),
-            )
-        )
-
-    db.add(
-        Alerta(
-            turno_id=turno_bajada.id,
-            eje="HSE",
-            severidad="AMARILLA",
-            titulo="Alerta Amarilla por viento en pad (46 km/h)",
-            descripcion=(
-                "Ráfagas entre 40 y 55 km/h en PAD-BAJADA-DEL-PALO-07. Monitoreo de anemómetro "
-                "cada 15 minutos conforme a las reglas operativas de la empresa."
-            ),
-        )
-    )
-
+    # 5. Pozos limpios sin eventos ni alertas precargadas (0 eventos, 0 alertas, NPT = 0, VERDE · Normal)
     await db.commit()
 
     return {
@@ -866,8 +725,8 @@ async def _seed_demo_data(db: AsyncSession) -> dict:
         "pozos_cargados": 3,
         "usuarios_cargados": 4,
         "sops_cargados": len(sops_data),
-        "eventos_cargados": len(eventos_seed_all),
-        "alertas_cargadas": len(alertas_aguada) + 1,
+        "eventos_cargados": 0,
+        "alertas_cargadas": 0,
     }
 
 
@@ -2188,7 +2047,7 @@ async def synthesize_speech(
 ) -> StreamingResponse:
     # Identidad de voz fija del asistente "Che, Raúl" sin depender del usuario ni del rol
     _ = user
-    texto_limpio = _prepare_tts_text(payload.text, max_chars=320)
+    texto_limpio = _prepare_tts_text(payload.text)
     if not texto_limpio:
         raise HTTPException(status_code=400, detail="No hay texto válido para sintetizar.")
 
