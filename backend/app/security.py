@@ -15,7 +15,7 @@ from typing import Any
 
 import bcrypt
 from fastapi import Depends, Header, HTTPException, Request, UploadFile
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,18 +40,20 @@ MAX_AUDIO_B64_CHARS = int(MAX_AUDIO_SIZE_BYTES * 4 / 3) + 256
 
 ALLOWED_IMAGE_FORMATS = {
     "JPEG": ".jpg",
+    "MPO": ".jpg",
     "PNG": ".png",
     "WEBP": ".webp",
 }
-ALLOWED_UPLOAD_MIMES = {
-    "",
-    "application/octet-stream",
-    "image/jpeg",
-    "image/jpg",
-    "image/png",
-    "image/webp",
+BLOCKED_UPLOAD_MIMES = {
+    "text/html",
+    "application/xhtml+xml",
+    "image/svg+xml",
+    "application/javascript",
+    "text/javascript",
+    "application/x-php",
+    "application/x-httpd-php",
 }
-ALLOWED_UPLOAD_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+ALLOWED_UPLOAD_EXTENSIONS = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".mpo"}
 SAFE_FOTO_URL_RE = re.compile(r"^/uploads/[0-9a-f]{32}\.(?:jpg|png|webp)$")
 
 _SENSITIVE_LOG_KEYS = {
@@ -423,11 +425,11 @@ def validate_audio_base64(audio_b64: str | None) -> None:
 
 async def validate_and_save_image(file: UploadFile) -> str:
     declared_mime = (file.content_type or "").split(";")[0].strip().lower()
-    if declared_mime not in ALLOWED_UPLOAD_MIMES:
+    if declared_mime in BLOCKED_UPLOAD_MIMES:
         log_security_event("upload_mime_rejected", mime=declared_mime)
         raise HTTPException(
             status_code=400,
-            detail="Tipo de archivo no permitido. Solo se aceptan JPEG, PNG o WEBP.",
+            detail="Tipo de archivo no permitido. Solo se aceptan imágenes JPEG, PNG o WEBP.",
         )
 
     original_name = (file.filename or "").strip()
@@ -443,34 +445,82 @@ async def validate_and_save_image(file: UploadFile) -> str:
                 detail="Extensión no permitida. Solo se aceptan .jpg, .png o .webp.",
             )
 
-    data = await file.read(MAX_IMAGE_SIZE_BYTES + 1)
+    try:
+        data = await file.read(MAX_IMAGE_SIZE_BYTES + 1)
+    except Exception as exc:
+        security_logger.exception("Error leyendo bytes de imagen subida: %s", type(exc).__name__)
+        raise HTTPException(status_code=400, detail="No se pudo leer el archivo de imagen.") from exc
+
     if not data:
         raise HTTPException(status_code=400, detail="El archivo de imagen está vacío.")
     if len(data) > MAX_IMAGE_SIZE_BYTES:
-        raise HTTPException(status_code=413, detail="La imagen supera el límite de 5 MB.")
+        raise HTTPException(status_code=413, detail="La imagen supera el límite máximo de 5 MB.")
 
+    # Detectar formato real desde los bytes (sin fallar por content_type vacío u octet-stream de celulares)
     try:
         with Image.open(io.BytesIO(data)) as img:
-            img_format = img.format
+            img_format = (img.format or "").upper()
             img.verify()
     except (UnidentifiedImageError, OSError, ValueError) as exc:
-        log_security_event("upload_invalid_image_bytes")
-        raise HTTPException(status_code=400, detail="Archivo de imagen inválido o corrupto.") from exc
-
-    ext = ALLOWED_IMAGE_FORMATS.get(img_format or "")
-    if not ext:
+        log_security_event("upload_invalid_image_bytes", mime=declared_mime or "empty")
         raise HTTPException(
             status_code=400,
-            detail="Formato no permitido. Solo se aceptan JPEG, PNG o WEBP.",
+            detail="El archivo no es una imagen válida o está dañado (formatos permitidos: JPEG, PNG, WEBP).",
+        ) from exc
+
+    ext = ALLOWED_IMAGE_FORMATS.get(img_format)
+    if not ext:
+        log_security_event("upload_format_rejected", format=img_format or "unknown")
+        raise HTTPException(
+            status_code=400,
+            detail="Formato de imagen no soportado. Solo se aceptan JPEG, PNG o WEBP.",
         )
 
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    upload_root = UPLOAD_DIR.resolve()
-    filename = f"{uuid.uuid4().hex}{ext}"
-    destination = (upload_root / filename).resolve()
-    if destination.parent != upload_root:
-        log_security_event("upload_destination_escape_blocked")
-        raise HTTPException(status_code=400, detail="Destino de archivo inválido.")
+    # Re-codificar limpiamente eliminando metadata EXIF corrupta y normalizando MPO/JPEG de celulares
+    try:
+        with Image.open(io.BytesIO(data)) as src:
+            try:
+                clean_img = ImageOps.exif_transpose(src)
+            except Exception:
+                clean_img = src.copy()
 
-    destination.write_bytes(data)
+            out_buf = io.BytesIO()
+            if img_format in {"JPEG", "MPO"}:
+                if clean_img.mode not in ("RGB", "L"):
+                    clean_img = clean_img.convert("RGB")
+                clean_img.save(out_buf, format="JPEG", quality=88, optimize=True)
+            elif img_format == "PNG":
+                if clean_img.mode not in ("RGB", "RGBA", "L", "LA"):
+                    clean_img = clean_img.convert("RGBA")
+                clean_img.save(out_buf, format="PNG", optimize=True)
+            else:
+                if clean_img.mode not in ("RGB", "RGBA"):
+                    clean_img = clean_img.convert("RGB")
+                clean_img.save(out_buf, format="WEBP", quality=88)
+            clean_bytes = out_buf.getvalue()
+    except Exception as exc:
+        security_logger.exception("Error saneando/re-codificando imagen (%s)", img_format)
+        raise HTTPException(
+            status_code=400,
+            detail="No se pudo procesar la imagen. Probá con otra foto en formato JPG, PNG o WEBP.",
+        ) from exc
+
+    try:
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        upload_root = UPLOAD_DIR.resolve()
+        filename = f"{uuid.uuid4().hex}{ext}"
+        destination = (upload_root / filename).resolve()
+        if destination.parent != upload_root:
+            log_security_event("upload_destination_escape_blocked")
+            raise HTTPException(status_code=400, detail="Destino de archivo inválido.")
+        destination.write_bytes(clean_bytes)
+    except HTTPException:
+        raise
+    except OSError as exc:
+        security_logger.exception("Error de escritura en UPLOAD_DIR (%s): %s", UPLOAD_DIR, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo guardar la imagen en el servidor. Intentá nuevamente.",
+        ) from exc
+
     return f"/uploads/{filename}"

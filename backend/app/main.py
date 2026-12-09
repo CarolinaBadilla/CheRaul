@@ -1280,7 +1280,16 @@ async def upload_photo(
             detail=f"El rol {user.rol} no puede adjuntar evidencia operativa de campo.",
         )
 
-    foto_url = await validate_and_save_image(file)
+    try:
+        foto_url = await validate_and_save_image(file)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error inesperado al subir foto en /api/upload-photo (pozo_id=%s)", pozo_id)
+        raise HTTPException(
+            status_code=400,
+            detail="No se pudo procesar la imagen cargada. Verificá el formato y volvé a intentar.",
+        )
     return {"foto_url": foto_url}
 
 
@@ -1296,7 +1305,13 @@ async def _process_chat_request(
     if not payload.texto.strip() and not payload.audio_b64:
         raise HTTPException(status_code=400, detail="Debés enviar texto o audio.")
 
-    safe_foto_url = validate_foto_url(payload.foto_url)
+    try:
+        safe_foto_url = validate_foto_url(payload.foto_url)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error inesperado validando foto_url en /api/chat")
+        raise HTTPException(status_code=400, detail="Ruta de imagen adjunta inválida.")
     validate_audio_base64(payload.audio_b64)
 
     modo_norm = (payload.modo or "").strip().lower()

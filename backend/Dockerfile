@@ -10,7 +10,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 RUN useradd --uid 1001 --create-home --shell /usr/sbin/nologin appuser \
     && mkdir -p /app/uploads \
-    && chown -R appuser:appuser /app
+    && chown -R appuser:appuser /app /app/uploads \
+    && chmod 775 /app/uploads
 
 COPY --chown=appuser:appuser app ./app
 

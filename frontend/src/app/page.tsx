@@ -38,7 +38,6 @@ import {
   Volume2,
   VolumeX,
   Wind,
-  Wrench,
   X,
 } from "lucide-react";
 
@@ -897,7 +896,6 @@ export default function HomePage() {
   const isGerencia = auth?.usuario.rol === "GERENCIA";
   const isAdmin = auth?.usuario.rol === "ADMIN";
   const isHse = auth?.usuario.rol === "HSE";
-  const isMantenimiento = auth?.usuario.rol === "MANTENIMIENTO";
   const isSupervisor = auth?.usuario.rol === "SUPERVISOR";
   const isReadOnlyWell = Boolean(activePozo?.solo_lectura || isGerencia || isAdmin);
   const activeChatMode: ChatMode = isReadOnlyWell ? "consulta" : chatMode;
@@ -1945,10 +1943,10 @@ export default function HomePage() {
     ? RELEVO_CHIPS
     : [];
 
-  const showIotPanel = isSupervisor && !isReadOnlyWell;
+  const inDetailView = !isAdmin && !showEquiposView && (!isGerencia || gerenciaView === "detalle");
+  const showIotPanel = inDetailView;
   const showHseAuditPanel = isHse && !isReadOnlyWell;
   const hasRightPanel = showIotPanel || showHseAuditPanel;
-  const inDetailView = !isAdmin && !showEquiposView && (!isGerencia || gerenciaView === "detalle");
 
   const adminPozosFiltered = (adminOverview?.pozos ?? []).filter((p) =>
     gerenciaTab === "ACTIVOS" ? p.estado === "ACTIVO" : p.estado === "CERRADO"
@@ -2124,47 +2122,36 @@ export default function HomePage() {
                         className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
                       >
                         <UserCog className="h-5 w-5 text-[#9CA3AF]" />
-                        Mi Perfil
+                        Perfil
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isAdmin) {
+                            setAdminSection("equipos");
+                          } else {
+                            setShowEquiposView((v) => !v);
+                          }
+                          setMobileMenuOpen(false);
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
+                      >
+                        <QrCode className="h-5 w-5 text-[#A3F700]" />
+                        {!isAdmin && showEquiposView ? "Volver al Pozo" : "Equipos y QR"}
                       </button>
 
                       {isAdmin && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setAdminSection("usuarios");
-                              setMobileMenuOpen(false);
-                            }}
-                            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
-                          >
-                            <Shield className="h-5 w-5 text-[#A3F700]" />
-                            Usuarios
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setAdminSection("equipos");
-                              setMobileMenuOpen(false);
-                            }}
-                            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
-                          >
-                            <QrCode className="h-5 w-5 text-[#A3F700]" />
-                            Equipos y QR
-                          </button>
-                        </>
-                      )}
-
-                      {!isAdmin && (
                         <button
                           type="button"
                           onClick={() => {
-                            setShowEquiposView((v) => !v);
+                            setAdminSection("usuarios");
                             setMobileMenuOpen(false);
                           }}
                           className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
                         >
-                          <QrCode className="h-5 w-5 text-[#A3F700]" />
-                          {showEquiposView ? "Volver al Pozo" : "Equipos y QR"}
+                          <Shield className="h-5 w-5 text-[#A3F700]" />
+                          Panel Usuarios (Admin)
                         </button>
                       )}
 
@@ -2183,17 +2170,17 @@ export default function HomePage() {
                         </button>
                       )}
 
-                      {!isAdmin && activePozo && (
-                        <button
-                          type="button"
-                          onClick={() => void handleDownloadPdf()}
-                          disabled={busyAction !== null}
-                          className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
-                        >
-                          <Download className="h-5 w-5 text-[#9CA3AF]" />
-                          {busyAction === "pdf" ? "Generando PDF..." : "Parte PDF"}
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadPdf()}
+                        disabled={busyAction !== null || !activePozo}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28] disabled:opacity-45"
+                      >
+                        <Download className="h-5 w-5 text-[#9CA3AF]" />
+                        {busyAction === "pdf"
+                          ? "Generando PDF..."
+                          : "Descargar informe en PDF"}
+                      </button>
 
                       <button
                         type="button"
@@ -2202,7 +2189,7 @@ export default function HomePage() {
                         className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-[#F5F3EA] hover:bg-[#1A1E28]"
                       >
                         <Database className="h-5 w-5 text-[#9CA3AF]" />
-                        Reiniciar Demo
+                        Reiniciar demo
                       </button>
 
                       <button
@@ -2211,7 +2198,7 @@ export default function HomePage() {
                         className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-base font-semibold text-red-300 hover:bg-red-500/15"
                       >
                         <LogOut className="h-5 w-5" />
-                        Cerrar Sesión
+                        Cerrar sesión
                       </button>
                     </div>
                   </div>
@@ -3394,7 +3381,7 @@ export default function HomePage() {
             </section>
           </div>
 
-          {/* ==================== COLUMNA DERECHA SUPERVISOR: SIMULADOR IoT ==================== */}
+          {/* ==================== COLUMNA DERECHA: SENSORES IoT (+ LOTO PARA HSE) ==================== */}
           {showIotPanel && (
             <aside
               className={`flex-col gap-3 overflow-y-auto rounded-2xl border border-[#232834] bg-[#13161D] p-4 lg:h-fit ${
@@ -3404,7 +3391,7 @@ export default function HomePage() {
               <div className="flex items-center gap-2 border-b border-[#232834] pb-3">
                 <Cpu className="h-5 w-5 shrink-0 text-[#9CA3AF]" />
                 <div>
-                  <h2 className="text-base font-bold text-[#F5F3EA]">Simulador IoT</h2>
+                  <h2 className="text-base font-bold text-[#F5F3EA]">Sensores IoT</h2>
                   <p className="text-sm text-[#9CA3AF]">Telemetría en vivo</p>
                 </div>
               </div>
@@ -3412,7 +3399,7 @@ export default function HomePage() {
               <div className="space-y-3">
                 <button
                   type="button"
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || isClosedWell}
                   onClick={() =>
                     void handleSimulateTelemetry(
                       `Anemómetro ${activePozo?.codigo || "Pad"}`,
@@ -3432,7 +3419,7 @@ export default function HomePage() {
 
                 <button
                   type="button"
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || isClosedWell}
                   onClick={() =>
                     void handleSimulateTelemetry(
                       `Manifold ${activePozo?.set_activo || "SET"}`,
@@ -3450,82 +3437,81 @@ export default function HomePage() {
                   <Gauge className="h-5 w-5 shrink-0 text-[#9CA3AF]" />
                 </button>
               </div>
-            </aside>
-          )}
 
-          {/* ==================== COLUMNA DERECHA HSE: AUDITORÍA REGLAS Y BLOQUEOS LOTO ==================== */}
-          {showHseAuditPanel && (
-            <aside
-              className={`flex-col gap-3 overflow-y-auto rounded-2xl border border-[#232834] bg-[#13161D] p-4 lg:h-fit ${
-                activeTab === "hse" ? "flex flex-1" : "hidden lg:flex"
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2 border-b border-[#232834] pb-3">
-                <div className="flex items-center gap-2">
-                  <ShieldCheck className="h-5 w-5 shrink-0 text-[#A3F700]" />
-                  <div>
-                    <h2 className="text-base font-bold text-[#F5F3EA]">
-                      Auditoría y Bloqueos LOTO
-                    </h2>
-                    <p className="text-sm text-[#9CA3AF]">
-                      {currentHseChecked.length}/{HSE_LOTO_CHECKLIST.length} verificados
-                    </p>
+              {isClosedWell && (
+                <p className="rounded-xl border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                  Pozo cerrado: la simulación de telemetría está deshabilitada en modo histórico.
+                </p>
+              )}
+
+              {showHseAuditPanel && (
+                <div className="mt-2 space-y-2.5 border-t border-[#232834] pt-3">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="h-5 w-5 shrink-0 text-[#A3F700]" />
+                    <div>
+                      <h3 className="text-sm font-bold text-[#F5F3EA]">
+                        Auditoría y Bloqueos LOTO
+                      </h3>
+                      <p className="text-xs text-[#9CA3AF]">
+                        {currentHseChecked.length}/{HSE_LOTO_CHECKLIST.length} verificados
+                      </p>
+                    </div>
                   </div>
+
+                  <div className="space-y-2">
+                    {HSE_LOTO_CHECKLIST.map((item) => {
+                      const checked = currentHseChecked.includes(item.id);
+                      return (
+                        <label
+                          key={item.id}
+                          className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-2.5 transition ${
+                            checked
+                              ? "border-[#A3F700]/45 bg-[#1A1E28]"
+                              : "border-[#232834] bg-[#0B0D11]"
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleHseCheck(item.id)}
+                            className="mt-1 h-4 w-4 shrink-0 accent-[#A3F700]"
+                          />
+                          <span
+                            className={`text-xs leading-snug ${
+                              checked ? "font-semibold text-[#F5F3EA]" : "text-[#9CA3AF]"
+                            }`}
+                          >
+                            {item.label}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={sendingChat || currentHseChecked.length === 0}
+                    onClick={() => void handleSubmitHseAudit()}
+                    className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#A3F700] px-4 text-sm font-extrabold text-[#0B0D11] transition hover:bg-[#b5ff2e] disabled:opacity-40"
+                  >
+                    <ClipboardCheck className="h-4 w-4" />
+                    Preparar Registro HSE
+                  </button>
                 </div>
-              </div>
-
-              <div className="space-y-2">
-                {HSE_LOTO_CHECKLIST.map((item) => {
-                  const checked = currentHseChecked.includes(item.id);
-                  return (
-                    <label
-                      key={item.id}
-                      className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 transition ${
-                        checked
-                          ? "border-[#A3F700]/45 bg-[#1A1E28]"
-                          : "border-[#232834] bg-[#0B0D11]"
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleHseCheck(item.id)}
-                        className="mt-1 h-4 w-4 shrink-0 accent-[#A3F700]"
-                      />
-                      <span
-                        className={`text-sm leading-snug ${
-                          checked ? "font-semibold text-[#F5F3EA]" : "text-[#9CA3AF]"
-                        }`}
-                      >
-                        {item.label}
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-
-              <button
-                type="button"
-                disabled={sendingChat || currentHseChecked.length === 0}
-                onClick={() => void handleSubmitHseAudit()}
-                className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#A3F700] px-4 text-sm font-extrabold text-[#0B0D11] transition hover:bg-[#b5ff2e] disabled:opacity-40"
-              >
-                <ClipboardCheck className="h-4 w-4" />
-                Preparar Registro HSE
-              </button>
+              )}
             </aside>
           )}
         </main>
       )}
 
-      {/* ==================== NAVEGACIÓN INFERIOR MÓVIL (14px LEGIBLE) ==================== */}
+      {/* ==================== NAVEGACIÓN INFERIOR MÓVIL FIJA (4 PESTAÑAS UNIFICADAS) ==================== */}
       {inDetailView && (
         <nav className="sticky bottom-0 z-30 shrink-0 border-t border-[#232834] bg-[#0B0D11] pb-[env(safe-area-inset-bottom)] lg:hidden">
           <div className="grid grid-cols-4">
             <button
               type="button"
               onClick={() => setActiveTab("chat")}
-              className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
+              className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-xs font-bold transition sm:text-sm ${
                 activeTab === "chat"
                   ? "border-t-2 border-[#A3F700] text-[#A3F700]"
                   : "text-[#9CA3AF]"
@@ -3538,20 +3524,20 @@ export default function HomePage() {
             <button
               type="button"
               onClick={() => setActiveTab("alertas")}
-              className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
+              className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-xs font-bold transition sm:text-sm ${
                 activeTab === "alertas"
                   ? "border-t-2 border-[#A3F700] text-[#A3F700]"
                   : "text-[#9CA3AF]"
               }`}
             >
               <AlertTriangle className="h-5 w-5" />
-              <span>Alertas ({totalAlerts})</span>
+              <span>{totalAlerts > 0 ? `Alertas (${totalAlerts})` : "Alertas"}</span>
             </button>
 
             <button
               type="button"
               onClick={() => setActiveTab("bitacora")}
-              className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
+              className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-xs font-bold transition sm:text-sm ${
                 activeTab === "bitacora"
                   ? "border-t-2 border-[#A3F700] text-[#A3F700]"
                   : "text-[#9CA3AF]"
@@ -3561,44 +3547,18 @@ export default function HomePage() {
               <span>Bitácora</span>
             </button>
 
-            {showIotPanel ? (
-              <button
-                type="button"
-                onClick={() => setActiveTab("iot")}
-                className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
-                  activeTab === "iot"
-                    ? "border-t-2 border-[#A3F700] text-[#A3F700]"
-                    : "text-[#9CA3AF]"
-                }`}
-              >
-                <Cpu className="h-5 w-5" />
-                <span>IoT</span>
-              </button>
-            ) : showHseAuditPanel ? (
-              <button
-                type="button"
-                onClick={() => setActiveTab("hse")}
-                className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
-                  activeTab === "hse"
-                    ? "border-t-2 border-[#A3F700] text-[#A3F700]"
-                    : "text-[#9CA3AF]"
-                }`}
-              >
-                <ShieldCheck className="h-5 w-5" />
-                <span>LOTO</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setShowEquiposView(true)}
-                className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-sm font-bold transition ${
-                  isMantenimiento ? "text-[#A3F700]" : "text-[#9CA3AF] hover:text-[#A3F700]"
-                }`}
-              >
-                <Wrench className="h-5 w-5" />
-                <span>Equipos</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setActiveTab("iot")}
+              className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-xs font-bold transition sm:text-sm ${
+                activeTab === "iot"
+                  ? "border-t-2 border-[#A3F700] text-[#A3F700]"
+                  : "text-[#9CA3AF]"
+              }`}
+            >
+              <Cpu className="h-5 w-5" />
+              <span>Sensores IoT</span>
+            </button>
           </div>
         </nav>
       )}
@@ -3625,6 +3585,25 @@ export default function HomePage() {
               >
                 <X className="h-5 w-5" />
               </button>
+            </div>
+
+            <div className="mb-4 grid grid-cols-2 gap-2.5 rounded-xl border border-[#232834] bg-[#0B0D11] p-3 text-xs">
+              <div>
+                <span className="text-[#9CA3AF]">DNI / Legajo</span>
+                <p className="mt-0.5 font-mono font-bold text-[#F5F3EA]">
+                  {auth.usuario.dni || "—"} · {auth.usuario.legajo}
+                </p>
+              </div>
+              <div>
+                <span className="text-[#9CA3AF]">Rol</span>
+                <p className="mt-0.5 font-extrabold text-[#A3F700]">{auth.usuario.rol}</p>
+              </div>
+              <div className="col-span-2">
+                <span className="text-[#9CA3AF]">Pozo asignado</span>
+                <p className="mt-0.5 font-bold text-[#F5F3EA]">
+                  {activePozo ? `${activePozo.codigo} (${activePozo.estado})` : "Sin pozo asignado"}
+                </p>
+              </div>
             </div>
 
             <form onSubmit={handleSaveProfile} className="space-y-4">
