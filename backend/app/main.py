@@ -30,6 +30,7 @@ from app.ai_service import (
     get_embedding,
     process_supervisor_input,
 )
+from app.config import settings
 from app.database import AsyncSessionLocal, get_db, init_db
 from app.models import Alerta, AsignacionPozo, Evento, Pozo, SOP, Turno, Usuario
 from app.security import (
@@ -39,6 +40,7 @@ from app.security import (
     get_current_user,
     hash_pin,
     require_gerencia,
+    sanitize_pii,
     validate_and_save_image,
     verify_pin_hash,
 )
@@ -223,6 +225,24 @@ class UpdatePozoRequest(BaseModel):
     set_activo: str | None = Field(default=None, min_length=2, max_length=64)
     etapa_actual: int | None = Field(default=None, ge=1, le=200)
     integrantes_ids: list[int] | None = None
+
+
+class TTSRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=4000)
+
+
+def _prepare_tts_text(raw: str, max_chars: int = 500) -> str:
+    cleaned = sanitize_pii(clean_plain_text(raw or ""))
+    # Eliminar hashes SHA-256 explícitos o cadenas hexadecimales largas
+    cleaned = re.sub(r"\bSHA-?256\s*[:#-]?\s*[0-9a-fA-F]{8,64}\b", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"#?[0-9a-fA-F]{16,64}\b", "", cleaned)
+    # Limpiar símbolos markdown y caracteres ruidosos para lectura en voz alta
+    cleaned = re.sub(r"[*#`_~>]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_chars:
+        truncated = cleaned[:max_chars].rsplit(" ", 1)[0].strip()
+        cleaned = truncated if len(truncated) >= max_chars // 2 else cleaned[:max_chars].strip()
+    return cleaned
 
 
 def _normalize_category(value: str) -> str:
@@ -2053,3 +2073,57 @@ async def admin_update_pozo(
         "cuadrilla_activa": crew,
         "reasignaciones": reassigned_notes,
     }
+
+
+@app.post("/api/tts")
+async def synthesize_speech(
+    payload: TTSRequest,
+    user: Usuario = Depends(get_current_user),
+) -> Response:
+    _ = user
+    texto_limpio = _prepare_tts_text(payload.text, max_chars=500)
+    if not texto_limpio:
+        raise HTTPException(status_code=400, detail="No hay texto válido para sintetizar.")
+
+    api_key = os.getenv("OPENROUTER_API_KEY", "").strip() or settings.OPENROUTER_API_KEY
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Servicio de síntesis de voz no configurado.",
+        )
+
+    tts_model = os.getenv("TTS_MODEL", "").strip() or settings.TTS_MODEL
+    tts_voice = os.getenv("TTS_VOICE", "").strip() or settings.TTS_VOICE
+    tts_url = f"{settings.OPENROUTER_BASE_URL}/audio/speech"
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                tts_url,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                    "HTTP-Referer": "https://cheraul.local",
+                    "X-Title": "Che Raul Vaca Muerta Ops",
+                },
+                json={
+                    "model": tts_model,
+                    "input": texto_limpio,
+                    "voice": tts_voice,
+                    "response_format": "mp3",
+                },
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Servicio de síntesis de voz temporalmente no disponible.",
+        ) from exc
+
+    content_type = (resp.headers.get("content-type") or "").lower()
+    if resp.status_code != 200 or not content_type.startswith("audio/") or not resp.content:
+        raise HTTPException(
+            status_code=503,
+            detail="El proveedor de voz no devolvió un audio válido.",
+        )
+
+    return Response(content=resp.content, media_type="audio/mpeg")

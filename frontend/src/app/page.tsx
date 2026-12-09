@@ -27,10 +27,13 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   UserCog,
   UserPlus,
   Users,
+  Volume2,
+  VolumeX,
   Wind,
   X,
 } from "lucide-react";
@@ -361,6 +364,11 @@ export default function HomePage() {
   const [sendingChat, setSendingChat] = useState(false);
   const [queueVersion, setQueueVersion] = useState(0);
 
+  // Text-to-Speech ("Voz de Raúl")
+  const [voiceEnabled, setVoiceEnabled] = useState(false);
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [loadingTtsMessageId, setLoadingTtsMessageId] = useState<string | null>(null);
+
   // Modal Mi Perfil (todos los usuarios)
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [profileNombre, setProfileNombre] = useState("");
@@ -389,6 +397,9 @@ export default function HomePage() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
+  const ttsRequestIdRef = useRef(0);
 
   const authHeaders = useCallback(
     (token: string) => ({
@@ -396,6 +407,176 @@ export default function HomePage() {
     }),
     []
   );
+
+  const stopPlayback = useCallback(() => {
+    ttsRequestIdRef.current += 1;
+    if (audioRef.current) {
+      audioRef.current.onended = null;
+      audioRef.current.onerror = null;
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setSpeakingMessageId(null);
+    setLoadingTtsMessageId(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopPlayback();
+    };
+  }, [stopPlayback]);
+
+  const speakWithBrowserFallback = useCallback(
+    (msgId: string, text: string, reqId: number) => {
+      if (ttsRequestIdRef.current !== reqId) return;
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        setLoadingTtsMessageId(null);
+        setSpeakingMessageId(null);
+        return;
+      }
+
+      try {
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = "es-AR";
+        utterance.rate = 1.0;
+
+        const voices = window.speechSynthesis.getVoices();
+        const preferred =
+          voices.find((v) => v.lang.toLowerCase() === "es-ar") ||
+          voices.find((v) => v.lang.toLowerCase().startsWith("es"));
+        if (preferred) {
+          utterance.voice = preferred;
+        }
+
+        utterance.onend = () => {
+          if (ttsRequestIdRef.current === reqId) {
+            setSpeakingMessageId(null);
+          }
+        };
+        utterance.onerror = () => {
+          if (ttsRequestIdRef.current === reqId) {
+            setSpeakingMessageId(null);
+          }
+        };
+
+        setLoadingTtsMessageId(null);
+        setSpeakingMessageId(msgId);
+        window.speechSynthesis.speak(utterance);
+      } catch {
+        setLoadingTtsMessageId(null);
+        setSpeakingMessageId(null);
+      }
+    },
+    []
+  );
+
+  const speakMessage = useCallback(
+    async (msgId: string, rawText: string) => {
+      if (speakingMessageId === msgId || loadingTtsMessageId === msgId) {
+        stopPlayback();
+        return;
+      }
+
+      const cleaned = cleanDisplayText(rawText).trim();
+      if (!cleaned) return;
+
+      stopPlayback();
+      const reqId = ++ttsRequestIdRef.current;
+
+      if (!auth?.token) {
+        speakWithBrowserFallback(msgId, cleaned, reqId);
+        return;
+      }
+
+      setLoadingTtsMessageId(msgId);
+      try {
+        const resp = await fetch(`${API_URL}/api/tts`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...authHeaders(auth.token),
+          },
+          body: JSON.stringify({ text: cleaned }),
+        });
+
+        if (ttsRequestIdRef.current !== reqId) return;
+
+        const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+        if (!resp.ok || !contentType.startsWith("audio/")) {
+          speakWithBrowserFallback(msgId, cleaned, reqId);
+          return;
+        }
+
+        const blob = await resp.blob();
+        if (ttsRequestIdRef.current !== reqId || blob.size === 0) {
+          if (ttsRequestIdRef.current === reqId) {
+            speakWithBrowserFallback(msgId, cleaned, reqId);
+          }
+          return;
+        }
+
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        audioRef.current = audio;
+        audioUrlRef.current = url;
+
+        audio.onended = () => {
+          if (ttsRequestIdRef.current === reqId) {
+            stopPlayback();
+          }
+        };
+        audio.onerror = () => {
+          if (ttsRequestIdRef.current === reqId) {
+            if (audioUrlRef.current) {
+              URL.revokeObjectURL(audioUrlRef.current);
+              audioUrlRef.current = null;
+            }
+            audioRef.current = null;
+            speakWithBrowserFallback(msgId, cleaned, reqId);
+          }
+        };
+
+        setLoadingTtsMessageId(null);
+        setSpeakingMessageId(msgId);
+        await audio.play();
+      } catch {
+        if (ttsRequestIdRef.current === reqId) {
+          if (audioUrlRef.current) {
+            URL.revokeObjectURL(audioUrlRef.current);
+            audioUrlRef.current = null;
+          }
+          audioRef.current = null;
+          speakWithBrowserFallback(msgId, cleaned, reqId);
+        }
+      }
+    },
+    [
+      auth?.token,
+      authHeaders,
+      loadingTtsMessageId,
+      speakWithBrowserFallback,
+      speakingMessageId,
+      stopPlayback,
+    ]
+  );
+
+  const toggleVoiceMode = () => {
+    setVoiceEnabled((prev) => {
+      const next = !prev;
+      if (!next) {
+        stopPlayback();
+      }
+      return next;
+    });
+  };
 
   const fetchDashboard = useCallback(
     async (token: string, pozoId: number) => {
@@ -615,6 +796,7 @@ export default function HomePage() {
   };
 
   const handleLogout = () => {
+    stopPlayback();
     window.localStorage.removeItem(AUTH_STORAGE_KEY);
     setAuth(null);
     setDashboard(null);
@@ -624,6 +806,7 @@ export default function HomePage() {
     setDraftEvent(null);
     setPendingConfirmation(null);
     setPendingPhotoUrl(null);
+    setVoiceEnabled(false);
     setStatusBanner(null);
     setWellDropdownOpen(false);
     setMobileMenuOpen(false);
@@ -915,6 +1098,12 @@ export default function HomePage() {
       return;
     }
 
+    const sentViaMic = Boolean(audioB64);
+    if (sentViaMic) {
+      setVoiceEnabled(true);
+    }
+    const shouldAutoSpeak = sentViaMic || voiceEnabled;
+
     const attachedPhoto = effectiveMode === "reporte" ? pendingPhotoUrl : null;
     const userMsg: ChatMessage = {
       id: `user-${Date.now()}`,
@@ -1008,16 +1197,23 @@ export default function HomePage() {
 
       const data = await resp.json();
 
+      const aiMsgId = `ai-${Date.now()}`;
+      const aiText = cleanDisplayText(data.respuesta_chat || "");
+
       setMessages((prev) => [
         ...prev,
         {
-          id: `ai-${Date.now()}`,
+          id: aiMsgId,
           sender: "assistant",
           author: "Che, Raúl",
-          text: cleanDisplayText(data.respuesta_chat || ""),
+          text: aiText,
           timestamp: new Date().toISOString(),
         },
       ]);
+
+      if (shouldAutoSpeak && aiText) {
+        void speakMessage(aiMsgId, aiText);
+      }
 
       if (effectiveMode === "reporte") {
         if (data.estado_flujo === "repregunta" && data.draft_event) {
@@ -2144,36 +2340,61 @@ export default function HomePage() {
                 </h2>
               </div>
 
-              {!isReadOnlyWell ? (
-                <div className="inline-flex rounded-xl border border-[#232834] bg-[#0B0D11] p-0.5 text-sm font-bold">
-                  <button
-                    type="button"
-                    onClick={() => setChatMode("reporte")}
-                    className={`rounded-lg px-3 py-1 transition ${
-                      chatMode === "reporte"
-                        ? "bg-[#A3F700] text-[#0B0D11]"
-                        : "text-[#9CA3AF] hover:text-[#F5F3EA]"
-                    }`}
-                  >
-                    Reportar
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setChatMode("consulta")}
-                    className={`rounded-lg px-3 py-1 transition ${
-                      chatMode === "consulta"
-                        ? "bg-[#A3F700] text-[#0B0D11]"
-                        : "text-[#9CA3AF] hover:text-[#F5F3EA]"
-                    }`}
-                  >
-                    Relevo
-                  </button>
-                </div>
-              ) : (
-                <span className="rounded-full border border-amber-400/40 bg-amber-500/15 px-3 py-0.5 text-sm font-bold text-amber-200">
-                  Solo Consulta
-                </span>
-              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={toggleVoiceMode}
+                  aria-pressed={voiceEnabled}
+                  title={
+                    voiceEnabled
+                      ? "Voz de Raúl activada (clic para silenciar)"
+                      : "Activar respuesta por voz de Raúl"
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-sm font-bold transition ${
+                    voiceEnabled
+                      ? "border-[#A3F700]/60 bg-[#A3F700]/15 text-[#A3F700]"
+                      : "border-[#232834] bg-[#0B0D11] text-[#9CA3AF] hover:text-[#F5F3EA]"
+                  }`}
+                >
+                  {voiceEnabled ? (
+                    <Volume2 className="h-4 w-4" />
+                  ) : (
+                    <VolumeX className="h-4 w-4" />
+                  )}
+                  <span className="hidden sm:inline">Voz</span>
+                </button>
+
+                {!isReadOnlyWell ? (
+                  <div className="inline-flex rounded-xl border border-[#232834] bg-[#0B0D11] p-0.5 text-sm font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setChatMode("reporte")}
+                      className={`rounded-lg px-3 py-1 transition ${
+                        chatMode === "reporte"
+                          ? "bg-[#A3F700] text-[#0B0D11]"
+                          : "text-[#9CA3AF] hover:text-[#F5F3EA]"
+                      }`}
+                    >
+                      Reportar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setChatMode("consulta")}
+                      className={`rounded-lg px-3 py-1 transition ${
+                        chatMode === "consulta"
+                          ? "bg-[#A3F700] text-[#0B0D11]"
+                          : "text-[#9CA3AF] hover:text-[#F5F3EA]"
+                      }`}
+                    >
+                      Relevo
+                    </button>
+                  </div>
+                ) : (
+                  <span className="rounded-full border border-amber-400/40 bg-amber-500/15 px-3 py-0.5 text-sm font-bold text-amber-200">
+                    Solo Consulta
+                  </span>
+                )}
+              </div>
             </div>
 
             {/* Banner de Relevo de Cuadrilla (filtra ÚNICAMENTE eventos ABIERTO) */}
@@ -2294,7 +2515,40 @@ export default function HomePage() {
                     >
                       <div className="mb-1 flex items-center justify-between gap-4 text-sm text-[#9CA3AF]">
                         <span className="font-bold text-[#F5F3EA]/90">{msg.author}</span>
-                        <span className="font-mono">{formatTime(msg.timestamp)}</span>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono">{formatTime(msg.timestamp)}</span>
+                          {!isUser && (
+                            <button
+                              type="button"
+                              onClick={() => void speakMessage(msg.id, msg.text)}
+                              aria-label={
+                                speakingMessageId === msg.id || loadingTtsMessageId === msg.id
+                                  ? "Detener audio de Che, Raúl"
+                                  : "Escuchar respuesta de Che, Raúl"
+                              }
+                              title={
+                                speakingMessageId === msg.id
+                                  ? "Detener reproducción"
+                                  : loadingTtsMessageId === msg.id
+                                    ? "Generando audio..."
+                                    : "Escuchar mensaje"
+                              }
+                              className={`inline-flex h-7 w-7 items-center justify-center rounded-lg border transition ${
+                                speakingMessageId === msg.id
+                                  ? "border-[#A3F700]/70 bg-[#A3F700]/15 text-[#A3F700]"
+                                  : loadingTtsMessageId === msg.id
+                                    ? "animate-pulse border-[#A3F700]/50 bg-[#A3F700]/10 text-[#A3F700]"
+                                    : "border-[#232834] bg-[#13161D] text-[#9CA3AF] hover:border-[#323949] hover:text-[#F5F3EA]"
+                              }`}
+                            >
+                              {speakingMessageId === msg.id ? (
+                                <Square className="h-3.5 w-3.5 fill-current" />
+                              ) : (
+                                <Volume2 className="h-4 w-4" />
+                              )}
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <p className="whitespace-pre-wrap">{cleanDisplayText(msg.text)}</p>
