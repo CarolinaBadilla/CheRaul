@@ -1,0 +1,666 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Che, Raúl — Presentación Comercial (Vaca Muerta)</title>
+  <style>
+    :root {
+      --bg-deep: #071d18;
+      --bg-main: #0B2B24;
+      --bg-card: #113930;
+      --bg-card-alt: #16463b;
+      --lime: #A6FF00;
+      --lime-soft: rgba(166, 255, 0, 0.14);
+      --amber: #FFD23F;
+      --red: #FF5A5F;
+      --cream: #F5F5E8;
+      --muted: #A9BEB4;
+      --border: rgba(166, 255, 0, 0.22);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: radial-gradient(circle at 85% 15%, #134237 0%, var(--bg-main) 45%, var(--bg-deep) 100%);
+      color: var(--cream);
+      font-family: "Montserrat", "Segoe UI", system-ui, -apple-system, sans-serif;
+      height: 100vh;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      user-select: none;
+    }
+
+    /* Barra superior */
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 18px 40px;
+      border-bottom: 1px solid rgba(245, 245, 232, 0.08);
+      background: rgba(7, 29, 24, 0.55);
+      backdrop-filter: blur(8px);
+      z-index: 10;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 24px;
+      font-weight: 800;
+      font-style: italic;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-badge {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: var(--lime);
+      color: var(--bg-deep);
+      display: grid;
+      place-items: center;
+      font-style: normal;
+      font-weight: 900;
+      font-size: 18px;
+    }
+
+    .brand span { color: var(--lime); }
+
+    .stage-pills {
+      display: flex;
+      gap: 10px;
+    }
+
+    .pill {
+      padding: 8px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      border: 1px solid rgba(245, 245, 232, 0.16);
+      color: var(--muted);
+      background: transparent;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+
+    .pill.active {
+      background: var(--lime);
+      color: var(--bg-deep);
+      border-color: var(--lime);
+      box-shadow: 0 0 20px rgba(166, 255, 0, 0.25);
+    }
+
+    .timer-box {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      padding: 7px 14px;
+      border-radius: 12px;
+      cursor: pointer;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .timer-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+
+    .timer-box.running .timer-dot {
+      background: var(--lime);
+      box-shadow: 0 0 10px var(--lime);
+    }
+
+    .timer-box.overtime .timer-dot {
+      background: var(--red);
+      box-shadow: 0 0 10px var(--red);
+    }
+
+    .timer-val {
+      font-weight: 800;
+      font-size: 16px;
+      color: var(--cream);
+    }
+
+    .timer-label {
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+    }
+
+    /* Contenedor de Slides */
+    main {
+      flex: 1;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 28px 56px;
+    }
+
+    .slide {
+      display: none;
+      width: 100%;
+      max-width: 1240px;
+      animation: fadeSlide 0.35s ease;
+    }
+
+    .slide.active {
+      display: grid;
+      gap: 28px;
+    }
+
+    @keyframes fadeSlide {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: var(--lime);
+      margin-bottom: 8px;
+    }
+
+    h1 {
+      font-size: clamp(32px, 3.6vw, 50px);
+      line-height: 1.12;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+
+    h1 em {
+      font-style: normal;
+      color: var(--lime);
+    }
+
+    .lead {
+      font-size: clamp(18px, 1.5vw, 22px);
+      line-height: 1.45;
+      color: var(--muted);
+      max-width: 960px;
+      margin-top: 10px;
+    }
+
+    /* Grids de tarjetas */
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 22px;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 24px;
+      align-items: stretch;
+    }
+
+    .card {
+      background: linear-gradient(160deg, var(--bg-card-alt) 0%, var(--bg-card) 100%);
+      border: 1px solid rgba(245, 245, 232, 0.1);
+      border-radius: 20px;
+      padding: 26px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      box-shadow: 0 14px 34px rgba(0, 0, 0, 0.24);
+    }
+
+    .card.highlight {
+      border-color: var(--border);
+      background: linear-gradient(160deg, rgba(166, 255, 0, 0.12) 0%, var(--bg-card) 100%);
+    }
+
+    .card.danger {
+      border-color: rgba(255, 90, 95, 0.35);
+      background: linear-gradient(160deg, rgba(255, 90, 95, 0.13) 0%, var(--bg-card) 100%);
+    }
+
+    .card-tag {
+      font-size: 12px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--lime);
+      margin-bottom: 10px;
+    }
+
+    .card.danger .card-tag { color: var(--red); }
+
+    .card h3 {
+      font-size: 23px;
+      line-height: 1.25;
+      margin-bottom: 10px;
+      color: var(--cream);
+    }
+
+    .card p {
+      font-size: 16px;
+      line-height: 1.5;
+      color: var(--muted);
+    }
+
+    .big-stat {
+      font-size: clamp(38px, 3.8vw, 56px);
+      font-weight: 900;
+      color: var(--amber);
+      line-height: 1.05;
+      margin: 8px 0;
+      letter-spacing: -0.02em;
+    }
+
+    .big-stat.red { color: var(--red); }
+    .big-stat.lime { color: var(--lime); }
+
+    /* Flujo central de la Demo */
+    .flow-row {
+      display: grid;
+      grid-template-columns: 1fr auto 1.15fr auto 1fr;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .arrow {
+      font-size: 28px;
+      font-weight: 900;
+      color: var(--lime);
+      text-align: center;
+    }
+
+    .center-hub {
+      border: 2px solid var(--lime);
+      border-radius: 22px;
+      padding: 24px;
+      background: radial-gradient(circle at top, rgba(166, 255, 0, 0.18), var(--bg-card));
+      text-align: center;
+      box-shadow: 0 0 36px rgba(166, 255, 0, 0.15);
+    }
+
+    .center-hub h3 {
+      font-size: 26px;
+      color: var(--lime);
+      margin-bottom: 8px;
+    }
+
+    .rule-banner {
+      margin-top: 14px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: rgba(7, 29, 24, 0.75);
+      border: 1px solid rgba(166, 255, 0, 0.3);
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--cream);
+    }
+
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 6px;
+    }
+
+    .chip {
+      background: rgba(7, 29, 24, 0.75);
+      border: 1px solid rgba(245, 245, 232, 0.15);
+      padding: 9px 14px;
+      border-radius: 12px;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--cream);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .chip b { color: var(--lime); }
+
+    .demo-cue {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      background: var(--lime-soft);
+      border: 1px dashed var(--lime);
+      border-radius: 16px;
+      padding: 14px 22px;
+    }
+
+    .demo-cue strong {
+      color: var(--lime);
+      font-size: 15px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .demo-cue span {
+      font-size: 15px;
+      color: var(--cream);
+    }
+
+    /* Footer */
+    footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 40px;
+      border-top: 1px solid rgba(245, 245, 232, 0.08);
+      background: rgba(7, 29, 24, 0.65);
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .nav-btns {
+      display: flex;
+      gap: 10px;
+    }
+
+    .btn-nav {
+      background: var(--bg-card);
+      color: var(--cream);
+      border: 1px solid rgba(245, 245, 232, 0.18);
+      padding: 8px 16px;
+      border-radius: 10px;
+      font-weight: 700;
+      font-size: 13px;
+      cursor: pointer;
+    }
+
+    .btn-nav:hover {
+      border-color: var(--lime);
+      color: var(--lime);
+    }
+
+    /* Modal de respaldo de datos */
+    .modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(4, 15, 12, 0.82);
+      backdrop-filter: blur(6px);
+      z-index: 50;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+
+    .modal-backdrop.open { display: flex; }
+
+    .modal {
+      background: var(--bg-card);
+      border: 1px solid var(--lime);
+      border-radius: 20px;
+      max-width: 680px;
+      width: 100%;
+      padding: 30px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+
+    .modal h2 {
+      color: var(--lime);
+      font-size: 22px;
+      margin-bottom: 12px;
+    }
+
+    .modal blockquote {
+      background: var(--bg-deep);
+      border-left: 4px solid var(--lime);
+      padding: 16px 18px;
+      border-radius: 10px;
+      font-size: 17px;
+      line-height: 1.5;
+      color: var(--cream);
+      margin: 14px 0 20px;
+    }
+
+    @media (max-width: 960px) {
+      .grid-3, .grid-2, .flow-row { grid-template-columns: 1fr; }
+      .arrow { transform: rotate(90deg); }
+      body { overflow-y: auto; height: auto; }
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="brand">
+      <div class="brand-badge">CR</div>
+      Che, <span>Raúl</span>
+    </div>
+
+    <div class="stage-pills">
+      <button class="pill active" onclick="goSlide(0)">1. El Problema · 20"</button>
+      <button class="pill" onclick="goSlide(1)">2. La Demo · 60-80"</button>
+      <button class="pill" onclick="goSlide(2)">3. El Piloto · 20"</button>
+    </div>
+
+    <div class="timer-box" id="timerBox" onclick="toggleTimer()" title="Clic o tecla T para iniciar/pausar cronómetro">
+      <div class="timer-dot"></div>
+      <div>
+        <div class="timer-val" id="timerDisplay">00:20</div>
+        <div class="timer-label" id="timerStatus">Pausado (T)</div>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- SLIDE 1: EL PROBLEMA (20") -->
+    <section class="slide active" id="slide-0">
+      <div>
+        <div class="eyebrow">01 · El Problema en Locación (20 segundos)</div>
+        <h1>Cuando rota el turno, <em>el conocimiento operativo se pierde</em></h1>
+        <p class="lead">Un supervisor entrante asume el pozo sin visibilidad real de las maniobras, desvíos y fallas ocurridas en la guardia anterior.</p>
+      </div>
+
+      <div class="grid-3">
+        <div class="card">
+          <div>
+            <div class="card-tag">Quién y Qué</div>
+            <h3>El supervisor que releva pierde contexto crítico</h3>
+            <p>Las novedades de la jornada quedan dispersas en planillas manuales, audios sueltos o charlas informales al pie del pozo.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div>
+            <div class="card-tag">Por Qué Impacta</div>
+            <h3>Búsqueda reactiva ante cada falla o maniobra</h3>
+            <p>Cuando surge un desvío, el equipo entrante pierde minutos valiosos rastreando qué pasó o llamando al turno saliente.</p>
+          </div>
+        </div>
+
+        <div class="card danger">
+          <div>
+            <div class="card-tag">Costo Operativo y HSE</div>
+            <div class="big-stat red">&gt; USD 2.000/h</div>
+            <p>Riesgo de maniobras sin bloqueo visible y Tiempo No Productivo (NPT) en escenarios críticos de perforación y servicios.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SLIDE 2: LA DEMO (60-80") -->
+    <section class="slide" id="slide-1">
+      <div>
+        <div class="eyebrow">02 · La Solución en Vivo (60 a 80 segundos)</div>
+        <h1>Che, Raúl: <em>memoria operativa en tiempo real</em> entre turnos</h1>
+      </div>
+
+      <div class="flow-row">
+        <div class="card">
+          <div class="card-tag">1 · Turno Saliente</div>
+          <h3>Cuenta qué pasó y por qué</h3>
+          <p>Carga novedades por voz o texto en segundos durante la jornada (ej. falla y bloqueo de una bomba).</p>
+        </div>
+
+        <div class="arrow">→</div>
+
+        <div class="center-hub">
+          <div class="card-tag">Asistente Operativo</div>
+          <h3>Che, Raúl</h3>
+          <p style="color: var(--cream); font-size: 16px;">Recibe, estructura y guarda la bitácora con trazabilidad completa.</p>
+          <div class="rule-banner">“Raúl no decide: hace que el que decide tenga toda la información.”</div>
+        </div>
+
+        <div class="arrow">→</div>
+
+        <div class="card highlight">
+          <div class="card-tag">2 · Turno Entrante</div>
+          <h3>Consulta y suma lo suyo</h3>
+          <p>Pregunta el estado antes de operar, recibe alertas activas y obtiene el Parte Gerencial listo.</p>
+        </div>
+      </div>
+
+      <div class="chips">
+        <div class="chip"><b>Alertas HSE/Energía</b> Umbrales fijos en vivo</div>
+        <div class="chip"><b>Sensores IoT</b> Telemetría de pozo</div>
+        <div class="chip"><b>Equipos + QR</b> Inventario y mantenimiento</div>
+        <div class="chip"><b>Parte PDF</b> Trazabilidad gerencial</div>
+        <div class="chip"><b>Estación Física</b> Pulsador sin celular</div>
+        <div class="chip"><b>Bajo Costo</b> Alta adaptabilidad sin frenar la operación</div>
+      </div>
+
+      <div class="demo-cue">
+        <strong>Secuencia en vivo:</strong>
+        <span>① Cargar novedad (falla de bomba) → ② Consultar relevo (turno entrante) → ③ Mostrar Parte extraído de bitácora</span>
+      </div>
+    </section>
+
+    <!-- SLIDE 3: EL PILOTO (20") -->
+    <section class="slide" id="slide-2">
+      <div>
+        <div class="eyebrow">03 · Próximo Paso: Validación en Campo (20 segundos)</div>
+        <h1>Diseñado para la realidad de <em>Neuquén y Río Negro</em></h1>
+        <p class="lead">Construido junto a colaboradores del rubro para operar en terreno real sin reemplazar los sistemas actuales de la operadora.</p>
+      </div>
+
+      <div class="grid-2">
+        <div class="card highlight">
+          <div>
+            <div class="card-tag">Listo para Terreno</div>
+            <h3>Adopción inmediata sin fricción</h3>
+            <p style="margin-bottom: 14px;">• Interfaces simples e intuitivas pensadas para captura rápida con guantes, ruido y baja conectividad.</p>
+            <p>• Se monta en paralelo a los sistemas existentes sin frenar ni modificar la estructura actual de la empresa.</p>
+          </div>
+          <div class="rule-banner" style="text-align: center; font-size: 16px;">
+            “Un turno termina, pero la operación continúa.”
+          </div>
+        </div>
+
+        <div class="card">
+          <div>
+            <div class="card-tag">Propuesta de Piloto</div>
+            <div class="big-stat lime">1 Cuadrilla Real</div>
+            <p>Hoy validamos con datos de prueba acotados. Buscamos ejecutar un piloto controlado en campo con una cuadrilla real para medir tiempos de relevo y calibrar el sistema en operación.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div>Neuquén · Vaca Muerta · Demo Comercial</div>
+    <div>Atajos: <b>← / →</b> cambiar bloque · <b>T</b> cronómetro · <b>F</b> respaldo de datos</div>
+    <div class="nav-btns">
+      <button class="btn-nav" onclick="openModal()">Respaldo de datos (F)</button>
+      <button class="btn-nav" onclick="prevSlide()">← Anterior</button>
+      <button class="btn-nav" onclick="nextSlide()">Siguiente →</button>
+    </div>
+  </footer>
+
+  <!-- Modal de respaldo metodológico si preguntan por fuentes -->
+  <div class="modal-backdrop" id="sourceModal" onclick="closeModal(event)">
+    <div class="modal" onclick="event.stopPropagation()">
+      <h2>Respaldo de Datos y Estudios de Campo</h2>
+      <p style="color: var(--muted); font-size: 15px;">Respuesta sugerida ante consultas sobre el origen de métricas de industria (NPT / rotación de turnos):</p>
+      <blockquote>
+        “Hicimos una research con múltiples IAs sobre estudios realizados por distintas empresas. Pero también estamos preparados para realizar pruebas y estudios en campo junto con ustedes para conocer específicamente a sus empresas.”
+      </blockquote>
+      <div style="text-align: right;">
+        <button class="pill active" onclick="closeModal()">Cerrar (Esc)</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const durations = [20, 75, 20]; // segundos sugeridos por bloque
+    let current = 0;
+    let remaining = durations[0];
+    let running = false;
+    let interval = null;
+
+    const slides = document.querySelectorAll('.slide');
+    const pills = document.querySelectorAll('.pill');
+    const timerBox = document.getElementById('timerBox');
+    const timerDisplay = document.getElementById('timerDisplay');
+    const timerStatus = document.getElementById('timerStatus');
+    const modal = document.getElementById('sourceModal');
+
+    function formatTime(sec) {
+      const abs = Math.abs(sec);
+      const m = String(Math.floor(abs / 60)).padStart(2, '0');
+      const s = String(abs % 60).padStart(2, '0');
+      return (sec < 0 ? '-' : '') + m + ':' + s;
+    }
+
+    function renderTimer() {
+      timerDisplay.textContent = formatTime(remaining);
+      timerBox.classList.toggle('running', running && remaining >= 0);
+      timerBox.classList.toggle('overtime', remaining < 0);
+      timerStatus.textContent = remaining < 0 ? 'Tiempo cumplido' : (running ? 'En curso (T)' : 'Pausado (T)');
+    }
+
+    function toggleTimer() {
+      running = !running;
+      if (running) {
+        interval = setInterval(() => {
+          remaining--;
+          renderTimer();
+        }, 1000);
+      } else {
+        clearInterval(interval);
+      }
+      renderTimer();
+    }
+
+    function goSlide(idx) {
+      current = (idx + slides.length) % slides.length;
+      slides.forEach((s, i) => s.classList.toggle('active', i === current));
+      pills.forEach((p, i) => p.classList.toggle('active', i === current));
+      remaining = durations[current];
+      renderTimer();
+    }
+
+    function nextSlide() { goSlide(current + 1); }
+    function prevSlide() { goSlide(current - 1); }
+
+    function openModal() { modal.classList.add('open'); }
+    function closeModal() { modal.classList.remove('open'); }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') return closeModal();
+      if (e.key.toLowerCase() === 'f') return modal.classList.contains('open') ? closeModal() : openModal();
+      if (modal.classList.contains('open')) return;
+      if (e.key === 'ArrowRight' || e.key === ' ') { e.preventDefault(); nextSlide(); }
+      if (e.key === 'ArrowLeft') { e.preventDefault(); prevSlide(); }
+      if (e.key.toLowerCase() === 't') { e.preventDefault(); toggleTimer(); }
+    });
+
+    renderTimer();
+  </script>
+</body>
+</html>
