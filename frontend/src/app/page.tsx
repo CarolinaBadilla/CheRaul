@@ -419,6 +419,7 @@ export default function HomePage() {
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
   const ttsRequestIdRef = useRef(0);
   const audioNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -442,10 +443,15 @@ export default function HomePage() {
 
   const stopPlayback = useCallback(() => {
     ttsRequestIdRef.current += 1;
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+      ttsAbortRef.current = null;
+    }
     if (audioRef.current) {
       audioRef.current.onended = null;
       audioRef.current.onerror = null;
       audioRef.current.pause();
+      audioRef.current.currentTime = 0;
       audioRef.current = null;
     }
     if (audioUrlRef.current) {
@@ -534,9 +540,7 @@ export default function HomePage() {
           "jorge",
           "pablo",
           "diego",
-          "raul",
           "male",
-          "hombre",
         ];
         const preferredLangs = ["es-ar", "es-es", "es-mx", "es-419"];
 
@@ -545,6 +549,7 @@ export default function HomePage() {
           return preferredLangs.includes(lang) || lang.startsWith("es");
         });
 
+        // Filtro único de voces masculinas (identidad fija de "Che, Raúl", sin depender del usuario ni rol)
         const maleSpanishVoices = spanishVoices.filter((v) => {
           const norm = normalizeName(v.name);
           return maleKeywords.some((kw) => norm.includes(kw));
@@ -604,6 +609,7 @@ export default function HomePage() {
       const textoLimpio = limpiarTextoPlano(rawText);
       if (!textoLimpio) return;
 
+      // Detener inmediatamente (pause + currentTime = 0) cualquier reproducción previa para evitar superposición
       stopPlayback();
       const reqId = ++ttsRequestIdRef.current;
 
@@ -612,6 +618,8 @@ export default function HomePage() {
         return;
       }
 
+      const controller = new AbortController();
+      ttsAbortRef.current = controller;
       setLoadingTtsMessageId(msgId);
       try {
         const resp = await fetch(`${API_URL}/api/tts`, {
@@ -621,6 +629,7 @@ export default function HomePage() {
             ...authHeaders(auth.token),
           },
           body: JSON.stringify({ text: textoLimpio }),
+          signal: controller.signal,
         });
 
         if (ttsRequestIdRef.current !== reqId) return;
@@ -639,6 +648,16 @@ export default function HomePage() {
           return;
         }
 
+        if (audioRef.current) {
+          audioRef.current.pause();
+          audioRef.current.currentTime = 0;
+          audioRef.current = null;
+        }
+        if (audioUrlRef.current) {
+          URL.revokeObjectURL(audioUrlRef.current);
+          audioUrlRef.current = null;
+        }
+
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
         audioRef.current = audio;
@@ -651,11 +670,15 @@ export default function HomePage() {
         };
         audio.onerror = () => {
           if (ttsRequestIdRef.current === reqId) {
+            if (audioRef.current) {
+              audioRef.current.pause();
+              audioRef.current.currentTime = 0;
+              audioRef.current = null;
+            }
             if (audioUrlRef.current) {
               URL.revokeObjectURL(audioUrlRef.current);
               audioUrlRef.current = null;
             }
-            audioRef.current = null;
             void speakWithBrowserFallback(msgId, textoLimpio, reqId);
           }
         };
@@ -665,12 +688,20 @@ export default function HomePage() {
         await audio.play();
       } catch {
         if (ttsRequestIdRef.current === reqId) {
+          if (audioRef.current) {
+            audioRef.current.pause();
+            audioRef.current.currentTime = 0;
+            audioRef.current = null;
+          }
           if (audioUrlRef.current) {
             URL.revokeObjectURL(audioUrlRef.current);
             audioUrlRef.current = null;
           }
-          audioRef.current = null;
           void speakWithBrowserFallback(msgId, textoLimpio, reqId);
+        }
+      } finally {
+        if (ttsAbortRef.current === controller) {
+          ttsAbortRef.current = null;
         }
       }
     },

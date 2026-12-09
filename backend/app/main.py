@@ -14,6 +14,7 @@ from xml.sax.saxutils import escape as xml_escape
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from reportlab.lib import colors
@@ -235,7 +236,7 @@ class TTSRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=4000)
 
 
-def _prepare_tts_text(raw: str, max_chars: int = 500) -> str:
+def _prepare_tts_text(raw: str, max_chars: int = 320) -> str:
     cleaned = sanitize_pii(limpiarTextoPlano(raw or ""))
     # Eliminar hashes SHA-256 explícitos o cadenas hexadecimales largas
     cleaned = re.sub(r"\bSHA-?256\s*[:#-]?\s*[0-9a-fA-F]{8,64}\b", "", cleaned, flags=re.IGNORECASE)
@@ -244,20 +245,14 @@ def _prepare_tts_text(raw: str, max_chars: int = 500) -> str:
     cleaned = re.sub(r"[*#_`~>]+", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if len(cleaned) > max_chars:
-        truncated = cleaned[:max_chars].rsplit(" ", 1)[0].strip()
-        cleaned = truncated if len(truncated) >= max_chars // 2 else cleaned[:max_chars].strip()
+        window = cleaned[:max_chars]
+        last_dot = window.rfind(".")
+        if last_dot >= 40:
+            cleaned = window[: last_dot + 1].strip()
+        else:
+            truncated = window.rsplit(" ", 1)[0].strip()
+            cleaned = truncated if len(truncated) >= max_chars // 2 else window.strip()
     return cleaned
-
-
-async def _synthesize_edge_tts(text: str, voice: str = "es-AR-TomasNeural") -> bytes:
-    import edge_tts
-
-    communicate = edge_tts.Communicate(text, voice)
-    audio_chunks = bytearray()
-    async for chunk in communicate.stream():
-        if chunk.get("type") == "audio" and chunk.get("data"):
-            audio_chunks.extend(chunk["data"])
-    return bytes(audio_chunks)
 
 
 def _normalize_category(value: str) -> str:
@@ -2141,69 +2136,56 @@ async def admin_update_pozo(
 async def synthesize_speech(
     payload: TTSRequest,
     user: Usuario = Depends(get_current_user),
-) -> Response:
+) -> StreamingResponse:
+    # Identidad de voz fija del asistente "Che, Raúl" sin depender del usuario ni del rol
     _ = user
-    texto_limpio = _prepare_tts_text(payload.text, max_chars=500)
+    texto_limpio = _prepare_tts_text(payload.text, max_chars=320)
     if not texto_limpio:
         raise HTTPException(status_code=400, detail="No hay texto válido para sintetizar.")
 
-    api_key = os.getenv("OPENROUTER_API_KEY", "").strip() or settings.OPENROUTER_API_KEY
-    tts_model = os.getenv("TTS_MODEL", "").strip() or settings.TTS_MODEL
-    tts_voice = os.getenv("TTS_VOICE", "").strip() or settings.TTS_VOICE or "Charon"
-    tts_url = f"{settings.OPENROUTER_BASE_URL}/audio/speech"
-
-    if api_key:
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.post(
-                    tts_url,
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                        "HTTP-Referer": "https://cheraul.local",
-                        "X-Title": "Che Raul Vaca Muerta Ops",
-                    },
-                    json={
-                        "model": tts_model,
-                        "input": texto_limpio,
-                        "voice": tts_voice or "Charon",
-                        "response_format": "mp3",
-                    },
-                )
-            content_type = (resp.headers.get("content-type") or "").lower()
-            if resp.status_code == 200 and content_type.startswith("audio/") and resp.content:
-                return Response(content=resp.content, media_type="audio/mpeg")
-
-            err_body = resp.text[:500] if resp.text else "<sin cuerpo>"
-            err_msg = (
-                f"[TTS OpenRouter ERROR] status={resp.status_code} "
-                f"content_type={content_type!r} body={err_body}"
-            )
-            logger.error(err_msg)
-            print(err_msg, flush=True)
-        except Exception as exc:
-            err_msg = f"[TTS OpenRouter EXCEPTION] {type(exc).__name__}: {exc}"
-            logger.error(err_msg)
-            print(err_msg, flush=True)
-    else:
-        warn_msg = "[TTS OpenRouter] OPENROUTER_API_KEY vacía; pasando a respaldo edge-tts."
-        logger.warning(warn_msg)
-        print(warn_msg, flush=True)
-
-    # Respaldo inmediato en backend con voz masculina argentina (es-AR-TomasNeural)
     try:
-        edge_audio = await _synthesize_edge_tts(texto_limpio, "es-AR-TomasNeural")
-        if edge_audio:
-            return Response(content=edge_audio, media_type="audio/mpeg")
-        err_msg = "[TTS edge-tts ERROR] Audio vacío devuelto por es-AR-TomasNeural."
-        logger.error(err_msg)
-        print(err_msg, flush=True)
+        import edge_tts
+
+        communicate = edge_tts.Communicate(texto_limpio, "es-AR-TomasNeural", rate="+12%")
+        raw_stream = communicate.stream()
+
+        # Esperar solo el primer chunk para validar conectividad y arrancar el streaming de inmediato
+        first_audio_chunk: bytes | None = None
+        async for chunk in raw_stream:
+            if chunk.get("type") == "audio" and chunk.get("data"):
+                first_audio_chunk = chunk["data"]
+                break
+
+        if not first_audio_chunk:
+            err_msg = "[TTS edge-tts ERROR] No se recibieron chunks de audio de es-AR-TomasNeural."
+            logger.error(err_msg)
+            print(err_msg, flush=True)
+            raise HTTPException(
+                status_code=503,
+                detail="Servicio de síntesis de voz temporalmente no disponible.",
+            )
+
+        async def audio_stream():
+            yield first_audio_chunk
+            async for chunk in raw_stream:
+                if chunk.get("type") == "audio" and chunk.get("data"):
+                    yield chunk["data"]
+
+        return StreamingResponse(
+            audio_stream(),
+            media_type="audio/mpeg",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+            },
+        )
+    except HTTPException:
+        raise
     except Exception as exc:
         err_msg = f"[TTS edge-tts EXCEPTION] {type(exc).__name__}: {exc}"
         logger.error(err_msg)
         print(err_msg, flush=True)
-
-    raise HTTPException(
-        status_code=503,
-        detail="Servicio de síntesis de voz temporalmente no disponible.",
-    )
+        raise HTTPException(
+            status_code=503,
+            detail="Servicio de síntesis de voz temporalmente no disponible.",
+        ) from exc
