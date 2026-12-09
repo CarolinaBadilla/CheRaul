@@ -52,3 +52,9 @@ async def init_db() -> None:
                 "NOT NULL DEFAULT 'CERRADO';"
             )
         )
+        await conn.execute(
+            text(
+                "ALTER TABLE alertas ADD COLUMN IF NOT EXISTS activa BOOLEAN "
+                "NOT NULL DEFAULT TRUE;"
+            )
+        )

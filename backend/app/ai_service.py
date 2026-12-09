@@ -93,18 +93,86 @@ def _parse_number(raw: str) -> float | None:
         return None
 
 
+_NORMALIZATION_KEYWORDS = (
+    "normalizó",
+    "normalizo",
+    "normalizado",
+    "normalizada",
+    "se normaliz",
+    "bajó el viento",
+    "bajo el viento",
+    "calmó el viento",
+    "calmo el viento",
+    "viento bajó",
+    "viento bajo",
+    "viento normal",
+    "se reparó",
+    "se reparo",
+    "reparado",
+    "reparada",
+    "reparación completa",
+    "reparacion completa",
+    "levantó el bloqueo",
+    "levanto el bloqueo",
+    "levantó bloqueo",
+    "levanto bloqueo",
+    "levantamos el bloqueo",
+    "levantamos el loto",
+    "se levantó el loto",
+    "se levanto el loto",
+    "bloqueo levantado",
+    "loto levantado",
+    "terminó la alerta",
+    "termino la alerta",
+    "fin de alerta",
+    "alerta resuelta",
+    "alerta cerrada",
+    "operativo nuevamente",
+    "operativa nuevamente",
+    "volvió a operar",
+    "volvio a operar",
+    "quedó operativo",
+    "quedo operativo",
+    "quedó operativa",
+    "quedo operativa",
+    "habilitado nuevamente",
+    "habilitada nuevamente",
+    "se resolvió",
+    "se resolvio",
+    "problema resuelto",
+    "falla resuelta",
+    "falla solucionada",
+    "solucionado",
+    "solucionada",
+    "desvío cerrado",
+    "desvio cerrado",
+    "camino liberado",
+    "camino habilitado",
+    "stock repuesto",
+    "arena repuesta",
+)
+
+
+def detect_normalization(text: str, resumen: str = "", ai_flag: bool = False) -> bool:
+    if ai_flag:
+        return True
+    combined_lower = f"{text or ''} {resumen or ''}".lower()
+    return any(kw in combined_lower for kw in _NORMALIZATION_KEYWORDS)
+
+
 def apply_deterministic_rules(
     text: str,
     resumen: str,
     categoria: str,
     alerta: dict[str, str] | None,
+    es_cierre_o_normalizacion: bool = False,
 ) -> tuple[str, dict[str, str] | None]:
     """Reglas deterministas duras en Python (umbrales y clasificación HSE obligatoria)."""
     combined = f"{text or ''} {resumen or ''}"
     combined_lower = combined.lower()
 
     final_cat = categoria.upper() if categoria.upper() in VALID_CATEGORIES else "ENERGIA"
-    final_alerta = dict(alerta) if isinstance(alerta, dict) else None
+    final_alerta = None if es_cierre_o_normalizacion else (dict(alerta) if isinstance(alerta, dict) else None)
 
     # 1) Clasificación obligatoria en HSE para grúas, izajes, indicadores de carga, LOTO, viento y seguridad física
     is_hse_forced = any(kw in combined_lower for kw in HSE_FORCED_KEYWORDS)
@@ -112,6 +180,10 @@ def apply_deterministic_rules(
         final_cat = "HSE"
         if final_alerta and final_alerta.get("eje") == "LOGISTICA":
             final_alerta["eje"] = "HSE"
+
+    # Si el reporte es de cierre o normalización, no disparar alertas nuevas salvo que siga superando un umbral duro
+    if es_cierre_o_normalizacion:
+        return final_cat, None
 
     # 2) Umbral duro de viento > 55 km/h -> Alerta ROJA en HSE
     wind_values: list[float] = []
@@ -411,7 +483,8 @@ async def process_supervisor_input(
         "- respuesta_chat (string): texto plano breve (máximo 2-3 líneas, sin markdown). Si `necesita_aclaracion` es true, "
         "hacé una única pregunta directa por los datos faltantes. Si es false, confirmá brevemente los hechos registrados (sin hacer nuevas preguntas) para que el operador los revise y confirme.\n"
         "- equipo (string): nombre del equipo o sector mencionado por el operador (ej. 'Mezclador químico', 'Bomba 4', 'Grúa auxiliar'), o 'Por confirmar'.\n"
-        "- estado (string): 'ABIERTO' si queda pendiente para el relevo o equipo detenido/con desvío activo; 'CERRADO' si ya quedó resuelto.\n"
+        "- estado (string): 'ABIERTO' si queda pendiente para el relevo o equipo detenido/con desvío activo; 'CERRADO' si ya quedó resuelto o normalizado.\n"
+        "- es_cierre_o_normalizacion (bool): true cuando el operador reporta que una alerta terminó, bajó el viento, se reparó un equipo, se levantó un bloqueo LOTO, se rehabilitó un equipo o se normalizó una condición previa; false en caso contrario. Si es true, devolvé estado='CERRADO' y alerta=null.\n"
         "- resumen_tecnico (string): relato objetivo, claro y en texto plano de los hechos reportados (combinando mensaje 1 + mensaje 2 si hay borrador).\n"
         "- categoria (string): exactamente uno de 'ENERGIA', 'LOGISTICA' o 'HSE'.\n"
         "- npt_minutos (int): minutos de NPT (Tiempo No Productivo) detenido reportados (0 si no hubo parada o no se informó).\n"
@@ -546,11 +619,21 @@ async def process_supervisor_input(
         if prev_msg and prev_msg not in merged_original:
             merged_original = f"{prev_msg} | Aclaración: {merged_original}"
 
+    es_cierre_o_normalizacion = detect_normalization(
+        text=merged_original,
+        resumen=resumen_tecnico,
+        ai_flag=bool(parsed.get("es_cierre_o_normalizacion", False)),
+    )
+    if es_cierre_o_normalizacion:
+        estado = "CERRADO"
+        alerta = None
+
     categoria_final, alerta_final = apply_deterministic_rules(
         text=merged_original,
         resumen=resumen_tecnico,
         categoria=categoria_raw,
         alerta=alerta,
+        es_cierre_o_normalizacion=es_cierre_o_normalizacion,
     )
 
     return {
@@ -559,12 +642,16 @@ async def process_supervisor_input(
         "respuesta_chat": respuesta_chat,
         "equipo": equipo,
         "estado": estado,
+        "es_cierre_o_normalizacion": es_cierre_o_normalizacion,
         "resumen_tecnico": resumen_tecnico,
         "mensaje_original": merged_original,
         "categoria": categoria_final,
         "npt_minutos": npt_minutos,
         "alerta": alerta_final,
     }
+
+
+extract_operational_event = process_supervisor_input
 
 
 async def answer_management_query(
@@ -589,6 +676,10 @@ async def answer_management_query(
         )
 
     system_prompt = (
+        "0. FILTRO OBLIGATORIO ANTES DE RESPONDER: Si la pregunta trata sobre temas ajenos a la operación del pozo "
+        "(como dólar, economía, política, clima futuro/pronóstico meteorológico fuera de mediciones actuales del pad, "
+        "deportes o temas personales), ignorá por completo la bitácora y respondé ÚNICAMENTE esta frase exacta: "
+        "'Solo puedo responder sobre la bitácora y las reglas de este pozo.'\n"
         "Sos 'Che, Raúl', relator objetivo de la bitácora operativa de Vaca Muerta.\n"
         f"{tone_block}\n"
         "REGLAS ESTRICTAS:\n"
@@ -596,7 +687,10 @@ async def answer_management_query(
         "2. Limitá tu respuesta a hechos registrados en el contexto y a las reglas operativas de la empresa. No inventes nada.\n"
         "3. Respuesta CORTA Y DIRECTA: máximo 3 a 4 líneas o viñetas concretas, sin introducciones largas ni despedidas.\n"
         "4. Respondé en texto plano limpio. PROHIBIDO usar asteriscos (**), guiones bajos (_), almohadillas (#) ni formato Markdown. Tampoco uses la sigla 'SOP'/'SOPs' (usá 'reglas operativas de la empresa').\n"
-        "5. Si mencionás NPT, referilo como 'NPT (Tiempo No Productivo)' (NUNCA 'No Productividad Total')."
+        "5. Si mencionás NPT, referilo como 'NPT (Tiempo No Productivo)' (NUNCA 'No Productividad Total').\n"
+        "6. Respondé SOLO lo que te preguntan. No agregues otros equipos ni eventos que no se pidieron, salvo que afecten directamente esa maniobra o ese equipo.\n"
+        "7. Si el equipo o dato que preguntan no figura en la bitácora, respondé solamente que no está registrado. No completes con otra información.\n"
+        "8. Si preguntan si pueden operar, retomar o usar algo: nombrá TODOS los eventos ABIERTOS y alertas que afecten esa maniobra o equipo, empezando por las fallas de equipos. Nunca menciones solo uno. Cerrá siempre con: 'No hay una habilitación registrada. Decide el supervisor responsable.', salvo que la habilitación figure en la bitácora.\n"
     )
 
     async with httpx.AsyncClient(base_url=OPENROUTER_BASE_URL, timeout=45.0) as client:
@@ -611,8 +705,8 @@ async def answer_management_query(
                     {
                         "role": "user",
                         "content": (
-                            f"BITÁCORA, ALERTAS Y REGLAS OPERATIVAS DEL POZO:\n{clean_context}\n\n"
-                            f"CONSULTA:\n{clean_question}"
+                            f"CONSULTA (aplicá primero la Regla 0 antes de leer la bitácora):\n{clean_question}\n\n"
+                            f"BITÁCORA, ALERTAS Y REGLAS OPERATIVAS DEL POZO:\n{clean_context}"
                         ),
                     },
                 ],

@@ -29,9 +29,10 @@ from app.ai_service import (
     answer_management_query,
     apply_deterministic_rules,
     clean_plain_text,
+    detect_normalization,
+    extract_operational_event,
     get_embedding,
     limpiarTextoPlano,
-    process_supervisor_input,
     transcribe_audio,
 )
 from app.config import settings
@@ -88,7 +89,8 @@ def _format_art_time(dt: datetime | None) -> str:
 
 
 def _compute_global_risk(alertas: list[Alerta], eventos: list[Evento]) -> tuple[str, str]:
-    ordered_alertas = sorted(alertas, key=lambda al: al.id or 0, reverse=True)
+    active_alertas = [al for al in alertas if getattr(al, "activa", True)]
+    ordered_alertas = sorted(active_alertas, key=lambda al: al.id or 0, reverse=True)
 
     for al in ordered_alertas:
         if al.severidad == "ROJA":
@@ -101,12 +103,147 @@ def _compute_global_risk(alertas: list[Alerta], eventos: list[Evento]) -> tuple[
             return "AMARILLO", f"AMARILLO · PRECAUCIÓN EN {eje_label}"
 
     for ev in eventos:
+        if (ev.estado or "CERRADO").upper() != "ABIERTO":
+            continue
         if ev.categoria == "HSE":
             combined = f"{ev.mensaje_original} {ev.resumen_tecnico}".lower()
             if any(keyword in combined for keyword in HSE_WARNING_KEYWORDS):
                 return "AMARILLO", "AMARILLO · PRECAUCIÓN OPERATIVA HSE"
 
     return "VERDE", "VERDE · OPERACIÓN NORMAL"
+
+
+_CLOSURE_THEME_GROUPS: dict[str, tuple[str, ...]] = {
+    "viento": ("viento", "rafaga", "anemometro", "clima"),
+    "grua": ("grua", "izaje", "indicador de carga", "celda de carga"),
+    "loto": ("loto", "bloqueo", "candado", "aislamiento"),
+    "bomba": ("bomba", "frac", "bombeo"),
+    "presion": ("presion", "manifold", "valvula", "linea de alta"),
+    "mezclador": ("mezclador", "blender", "quimico", "densimetro"),
+    "arena": ("arena", "tolva", "caja de arena", "stock"),
+    "camino": ("camino", "barro", "ripio", "huella", "camion", "transito"),
+}
+
+_EQUIPMENT_UNIT_RE = re.compile(
+    r"\b(grua|bomba|linea|valvula|camion|tolva|set|mezclador|blender)\s*(?:n[°o]?|nro|#)?\s*(\d+)\b"
+)
+
+_CLOSURE_STOPWORDS = {
+    "para", "como", "esta", "este", "esto", "esta", "pero", "todo", "toda", "todos",
+    "evento", "alerta", "reporte", "operativo", "operativa", "pozo", "etapa", "turno",
+    "normalizo", "normalizado", "normalizada", "resuelto", "resuelta", "cerrado",
+    "cerrada", "reparado", "reparada", "levantado", "levantada", "confirmar", "habilitado",
+    "habilitada", "nuevamente", "quedo", "volvio", "operar", "termino", "bajo", "calmo",
+    "equipo", "equipos", "sector", "zona", "area", "empresa", "reglas", "operativas",
+}
+
+
+def _extract_themes(folded_text: str) -> set[str]:
+    themes: set[str] = set()
+    for theme, keywords in _CLOSURE_THEME_GROUPS.items():
+        if any(kw in folded_text for kw in keywords):
+            themes.add(theme)
+    return themes
+
+
+def _extract_equipment_units(folded_text: str) -> set[tuple[str, str]]:
+    return set(_EQUIPMENT_UNIT_RE.findall(folded_text))
+
+
+def _extract_sig_tokens(folded_text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]{4,}", folded_text)
+        if tok not in _CLOSURE_STOPWORDS
+    }
+
+
+def _matches_normalization_target(
+    existing_axis: str,
+    existing_text: str,
+    new_axis: str,
+    new_equipo: str,
+    new_text: str,
+) -> bool:
+    ex_fold = _fold_text(existing_text)
+    new_fold = _fold_text(f"{new_equipo} {new_text}")
+
+    # Si ambos mencionan la misma familia de equipo con número explícito distinto (ej. Bomba 2 vs Bomba 4), no cerrar el otro
+    ex_units = _extract_equipment_units(ex_fold)
+    new_units = _extract_equipment_units(new_fold)
+    if ex_units and new_units:
+        same_family_units = [
+            (fam, num) for fam, num in ex_units if any(nf == fam for nf, _ in new_units)
+        ]
+        if same_family_units:
+            return bool(ex_units & new_units)
+
+    ex_themes = _extract_themes(ex_fold)
+    new_themes = _extract_themes(new_fold)
+
+    if ex_themes and new_themes:
+        if ex_themes & new_themes:
+            return True
+        # Temas distintos explícitos (ej. viento vs grúa): no cerrar el otro aunque compartan eje HSE
+        return False
+
+    # Coincidencia por tokens relevantes de equipo/tema
+    eq_tokens = _extract_sig_tokens(_fold_text(new_equipo))
+    ex_tokens = _extract_sig_tokens(ex_fold)
+    if eq_tokens and (eq_tokens & ex_tokens):
+        return True
+
+    # Si no hay tema específico conflictivo, cerrar los abiertos del mismo eje
+    return existing_axis == new_axis
+
+
+async def _close_open_events_and_alerts_for_normalization(
+    db: AsyncSession,
+    turno_id: int,
+    categoria: str,
+    equipo: str,
+    texto: str,
+) -> tuple[int, int]:
+    open_events_res = await db.execute(
+        select(Evento).where(
+            Evento.turno_id == turno_id,
+            func.upper(Evento.estado) == "ABIERTO",
+        )
+    )
+    active_alerts_res = await db.execute(
+        select(Alerta).where(
+            Alerta.turno_id == turno_id,
+            Alerta.activa.is_(True),
+        )
+    )
+
+    closed_events = 0
+    for ev in open_events_res.scalars().all():
+        ev_text = f"{ev.equipo or ''} {ev.mensaje_original} {ev.resumen_tecnico}"
+        if _matches_normalization_target(
+            existing_axis=(ev.categoria or "").upper(),
+            existing_text=ev_text,
+            new_axis=categoria,
+            new_equipo=equipo,
+            new_text=texto,
+        ):
+            ev.estado = "CERRADO"
+            closed_events += 1
+
+    resolved_alerts = 0
+    for al in active_alerts_res.scalars().all():
+        al_text = f"{al.titulo} {al.descripcion}"
+        if _matches_normalization_target(
+            existing_axis=(al.eje or "").upper(),
+            existing_text=al_text,
+            new_axis=categoria,
+            new_equipo=equipo,
+            new_text=texto,
+        ):
+            al.activa = False
+            resolved_alerts += 1
+
+    return closed_events, resolved_alerts
 
 
 async def _ensure_default_seed() -> None:
@@ -191,6 +328,7 @@ class ConfirmEventoRequest(BaseModel):
     categoria: str = "ENERGIA"
     equipo: str = "Por confirmar"
     estado: Literal["ABIERTO", "CERRADO"] = "ABIERTO"
+    es_cierre_o_normalizacion: bool = False
     npt_minutos: int = Field(default=0, ge=0)
     resumen_tecnico: str = Field(..., min_length=3)
     mensaje_original: str = Field(..., min_length=1)
@@ -329,6 +467,7 @@ def _serialize_alerta(alerta: Alerta) -> dict:
         "severidad": alerta.severidad,
         "titulo": alerta.titulo,
         "descripcion": alerta.descripcion,
+        "activa": bool(getattr(alerta, "activa", True)),
         "created_at": alerta.created_at.isoformat() if alerta.created_at else None,
     }
 
@@ -532,7 +671,7 @@ async def _build_rag_context(db: AsyncSession, pozo: Pozo, turno: Turno, query_t
 
     alertas_res = await db.execute(
         select(Alerta)
-        .where(Alerta.turno_id == turno.id)
+        .where(Alerta.turno_id == turno.id, Alerta.activa.is_(True))
         .order_by(Alerta.created_at.desc(), Alerta.id.desc())
         .limit(10)
     )
@@ -920,7 +1059,7 @@ async def _process_chat_request(
 
     try:
         context = await _build_rag_context(db, pozo, turno, effective_text)
-        ai_result = await process_supervisor_input(
+        ai_result = await extract_operational_event(
             text=effective_text,
             audio_b64=None,
             mime_type=None,
@@ -945,6 +1084,7 @@ async def _process_chat_request(
         "categoria": ai_result["categoria"],
         "equipo": limpiarTextoPlano(ai_result["equipo"]) or "Por confirmar",
         "estado": ai_result["estado"],
+        "es_cierre_o_normalizacion": bool(ai_result.get("es_cierre_o_normalizacion", False)),
         "npt_minutos": ai_result["npt_minutos"],
         "resumen_tecnico": limpiarTextoPlano(ai_result["resumen_tecnico"]),
         "mensaje_original": limpiarTextoPlano(ai_result["mensaje_original"]),
@@ -1026,6 +1166,11 @@ async def confirmar_evento(
     resumen_clean = clean_plain_text(payload.resumen_tecnico)
     equipo_clean = clean_plain_text(payload.equipo) or "Por confirmar"
     mensaje_clean = payload.mensaje_original.strip() or resumen_clean
+    is_cierre = detect_normalization(
+        text=mensaje_clean,
+        resumen=resumen_clean,
+        ai_flag=bool(payload.es_cierre_o_normalizacion),
+    )
 
     alerta_in = payload.alerta if isinstance(payload.alerta, dict) else None
     categoria_final, alerta_final = apply_deterministic_rules(
@@ -1033,7 +1178,21 @@ async def confirmar_evento(
         resumen=resumen_clean,
         categoria=_normalize_category(payload.categoria),
         alerta=alerta_in,
+        es_cierre_o_normalizacion=is_cierre,
     )
+
+    eventos_cerrados = 0
+    alertas_resueltas = 0
+    if is_cierre:
+        eventos_cerrados, alertas_resueltas = await _close_open_events_and_alerts_for_normalization(
+            db=db,
+            turno_id=turno.id,
+            categoria=categoria_final,
+            equipo=equipo_clean,
+            texto=f"{mensaje_clean} {resumen_clean}",
+        )
+
+    estado_final = "CERRADO" if is_cierre else payload.estado
 
     try:
         embedding = await get_embedding(
@@ -1044,7 +1203,7 @@ async def confirmar_evento(
 
     operador_nombre = user.nombre
     hash_integridad = compute_hash(
-        f"{turno.id}|{operador_nombre}|{equipo_clean}|{payload.estado}|{mensaje_clean}|{resumen_clean}|{categoria_final}|{payload.npt_minutos}"
+        f"{turno.id}|{operador_nombre}|{equipo_clean}|{estado_final}|{mensaje_clean}|{resumen_clean}|{categoria_final}|{payload.npt_minutos}"
     )
 
     evento = Evento(
@@ -1052,7 +1211,7 @@ async def confirmar_evento(
         operador=operador_nombre,
         usuario_rol=user.rol.lower(),
         equipo=equipo_clean,
-        estado=payload.estado,
+        estado=estado_final,
         mensaje_original=mensaje_clean,
         resumen_tecnico=resumen_clean,
         categoria=categoria_final,
@@ -1064,13 +1223,14 @@ async def confirmar_evento(
     db.add(evento)
 
     created_alerta: Alerta | None = None
-    if alerta_final and alerta_final.get("titulo"):
+    if not is_cierre and alerta_final and alerta_final.get("titulo"):
         created_alerta = Alerta(
             turno_id=turno.id,
             eje=_normalize_category(str(alerta_final.get("eje", categoria_final))),
             severidad=_normalize_severity(str(alerta_final.get("severidad", "AMARILLA"))),
             titulo=clean_plain_text(str(alerta_final["titulo"]))[:200],
             descripcion=clean_plain_text(str(alerta_final.get("descripcion", ""))),
+            activa=True,
         )
         db.add(created_alerta)
 
@@ -1079,10 +1239,24 @@ async def confirmar_evento(
     if created_alerta:
         await db.refresh(created_alerta)
 
+    # Recalcular Estado Operativo dinámico a partir de las alertas activas y eventos abiertos restantes
+    rem_eventos_res = await db.execute(select(Evento).where(Evento.turno_id == turno.id))
+    rem_alertas_res = await db.execute(
+        select(Alerta).where(Alerta.turno_id == turno.id, Alerta.activa.is_(True))
+    )
+    riesgo_global, riesgo_motivo = _compute_global_risk(
+        list(rem_alertas_res.scalars().all()),
+        list(rem_eventos_res.scalars().all()),
+    )
+
     return {
         "status": "ok",
         "evento": _serialize_evento(evento),
         "alerta": _serialize_alerta(created_alerta) if created_alerta else None,
+        "eventos_cerrados": eventos_cerrados,
+        "alertas_resueltas": alertas_resueltas,
+        "riesgo_global": riesgo_global,
+        "riesgo_motivo": riesgo_motivo,
     }
 
 
@@ -1102,7 +1276,7 @@ async def dashboard(
     )
     alertas_res = await db.execute(
         select(Alerta)
-        .where(Alerta.turno_id == turno.id)
+        .where(Alerta.turno_id == turno.id, Alerta.activa.is_(True))
         .order_by(Alerta.created_at.desc(), Alerta.id.desc())
     )
 
@@ -1149,7 +1323,7 @@ async def handover_report(
     )
     alertas_res = await db.execute(
         select(Alerta)
-        .where(Alerta.turno_id == turno.id)
+        .where(Alerta.turno_id == turno.id, Alerta.activa.is_(True))
         .order_by(Alerta.created_at.asc(), Alerta.id.asc())
     )
 
@@ -1522,7 +1696,7 @@ async def download_well_pdf(
     )
     alertas_res = await db.execute(
         select(Alerta)
-        .where(Alerta.turno_id == turno.id)
+        .where(Alerta.turno_id == turno.id, Alerta.activa.is_(True))
         .order_by(Alerta.created_at.asc(), Alerta.id.asc())
     )
 
@@ -1695,7 +1869,7 @@ async def admin_overview(
     for ev in eventos_res.scalars().all():
         eventos_by_turno.setdefault(ev.turno_id, []).append(ev)
 
-    alertas_res = await db.execute(select(Alerta))
+    alertas_res = await db.execute(select(Alerta).where(Alerta.activa.is_(True)))
     alertas_by_turno: dict[int, list[Alerta]] = {}
     for al in alertas_res.scalars().all():
         alertas_by_turno.setdefault(al.turno_id, []).append(al)
